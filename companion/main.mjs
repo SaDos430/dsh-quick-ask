@@ -714,6 +714,12 @@ function closePanel() {
   panel.visible = false
   panel.hover = null
   panel.inputFocused = false
+  // 通知宿主：这条会话用完了，立刻释放并从磁盘删掉，不留痕迹。
+  if (panel.sessionId !== '') {
+    send({ type: 'release', sessionId: panel.sessionId })
+    log(`released session ${panel.sessionId}`)
+  }
+  panel.sessionId = ''
   answerWindow.hide()
 }
 
@@ -794,6 +800,12 @@ function onSendToAgent() {
   if (selection === null) return
   const text = selection.text
   hideToolbar()
+  // 上一次面板的会话如果还开着，先释放掉，避免划词会话越堆越多。
+  if (panel.sessionId !== '') {
+    send({ type: 'release', sessionId: panel.sessionId })
+    log(`released previous session ${panel.sessionId}`)
+    panel.sessionId = ''
+  }
   panel.selection = text.length > 400 ? `${text.slice(0, 400)}…` : text
   panel.answer = ''
   panel.status = '正在思考…'

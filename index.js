@@ -174,11 +174,21 @@ export function apply(ctx, config = {}) {
       clearTimeout(helloTimer)
       for (const turn of turns.values()) turn.dispose()
       turns.clear()
-      for (const entry of sessions.values()) {
+      // 面板还开着就卸载（关插件 / 重启 DSH）时一并清掉会话文件，
+      // 否则"查询完立刻删掉"就漏了这一种情况。
+      for (const [sessionId, entry] of sessions) {
         try {
           void entry.handle.dispose()
         } catch {
           /* ignore */
+        }
+        const dir = findSessionDir(sessionId)
+        if (dir !== undefined) {
+          try {
+            fs.rmSync(dir, { recursive: true, force: true })
+          } catch {
+            /* ignore */
+          }
         }
       }
       sessions.clear()
@@ -202,6 +212,10 @@ export function apply(ctx, config = {}) {
         log(`companion: ${message.message ?? ''}`)
         return
       }
+      if (message?.type === 'release') {
+        await releaseSession(typeof message.sessionId === 'string' ? message.sessionId : '')
+        return
+      }
       if (message?.type !== 'ask') return
       const text = typeof message.text === 'string' ? message.text : ''
       if (text.trim() === '') return
@@ -218,6 +232,54 @@ export function apply(ctx, config = {}) {
           message: error instanceof Error ? error.message : String(error),
         })
       }
+    }
+
+    /**
+     * 释放并删除一条划词会话。
+     *
+     * DSH 的会话持久化服务**没有**删除接口（只有 create/open/flush/stat/list），
+     * 所以分两步：
+     *  1. `handle.dispose()` 把 agent 从内存注册表摘掉；
+     *  2. 直接在磁盘上删掉 `$DSH_HOME/sessions/<工作区>/<sessionId>/` 目录。
+     * 未分组列表是按磁盘上的会话文件列出来的，删掉目录它就不再出现。
+     */
+    async function releaseSession(sessionId) {
+      if (sessionId === '') return
+      const entry = sessions.get(sessionId)
+      sessions.delete(sessionId)
+      if (entry !== undefined) {
+        try {
+          await entry.handle.dispose()
+          log(`session ${sessionId} disposed`)
+        } catch (error) {
+          warn(`dispose failed for ${sessionId}`, error)
+        }
+      }
+      const dir = findSessionDir(sessionId)
+      if (dir === undefined) {
+        log(`session ${sessionId} has no directory on disk (nothing persisted)`)
+        return
+      }
+      try {
+        fs.rmSync(dir, { recursive: true, force: true })
+        log(`session ${sessionId} deleted from disk: ${dir}`)
+      } catch (error) {
+        warn(`could not delete ${dir}`, error)
+      }
+    }
+
+    /** 在会话根目录下找到某条会话所在的目录。 */
+    function findSessionDir(sessionId) {
+      const root = path.join(process.env.DSH_HOME ?? path.join(os.homedir(), '.dsh'), 'sessions')
+      try {
+        for (const workspace of fs.readdirSync(root)) {
+          const candidate = path.join(root, workspace, sessionId)
+          if (fs.existsSync(candidate)) return candidate
+        }
+      } catch (error) {
+        warn('could not scan the sessions directory', error)
+      }
+      return undefined
     }
 
     /**

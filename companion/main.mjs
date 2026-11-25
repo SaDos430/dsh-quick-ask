@@ -371,16 +371,18 @@ const answerWindow = kit.create({
   onMouseMove(point) {
     const id = panelHitTest(panelScale(), answerWindow.width, answerWindow.height, point)
     const hover = id ?? null
-    const changed = hover !== panel.hover
+    if (hover === panel.hover) return
     panel.hover = hover
-    // 悬停光标：可点区域给手型
-    answerWindow.setCursor(panelIsClickable(hover) ? handCursor : undefined)
-    if (changed) answerWindow.repaint()
+    answerWindow.repaint()
   },
   onMouseLeave() {
     if (panel.hover === null) return
     panel.hover = null
     answerWindow.repaint()
+  },
+  cursorFor(point) {
+    const id = panelHitTest(panelScale(), answerWindow.width, answerWindow.height, point)
+    return panelIsClickable(id) ? handCursor : undefined
   },
   onClick(point) {
     const id = panelHitTest(panelScale(), answerWindow.width, answerWindow.height, point)

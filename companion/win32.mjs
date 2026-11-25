@@ -152,6 +152,7 @@ export function createApi() {
     // ---- 窗口过程与消息 ----
     WM_DESTROY: 0x0002,
     WM_CLOSE: 0x0010,
+    WM_MOVE: 0x0003,
     WM_PAINT: 0x000F,
     WM_ERASEBKGND: 0x0014,
     WM_NCHITTEST: 0x0084,
@@ -256,6 +257,7 @@ export function createApi() {
     InvalidateRect: user32.func('bool __stdcall InvalidateRect(void *hWnd, void *rect, bool erase)'),
     UpdateWindow: user32.func('bool __stdcall UpdateWindow(void *hWnd)'),
     GetClientRect: user32.func('bool __stdcall GetClientRect(void *hWnd, QA_RECT *rect)'),
+    GetWindowRect: user32.func('bool __stdcall GetWindowRect(void *hWnd, QA_RECT *rect)'),
     GetDC: user32.func('void* __stdcall GetDC(void *hWnd)'),
     ReleaseDC: user32.func('int __stdcall ReleaseDC(void *hWnd, void *hdc)'),
     ValidateRect: user32.func('bool __stdcall ValidateRect(void *hWnd, QA_RECT *rect)'),
@@ -386,6 +388,30 @@ export function readWorkArea(api, x, y) {
       const work = info.rcWork
       if (work === undefined || work.right <= work.left || work.bottom <= work.top) return undefined
       return work
+    } finally {
+      koffi.free(slot)
+    }
+  } catch {
+    return undefined
+  }
+}
+
+/**
+ * 读窗口矩形（屏幕坐标）。
+ *
+ * 注意 `WM_NCHITTEST` 的 lParam 是**屏幕坐标**，而命中测试用的是客户区坐标，
+ * 必须先用这个换算，否则永远判不到标题栏。
+ */
+export function readWindowRect(api, hwnd) {
+  try {
+    const koffi = api.koffi
+    const slot = koffi.alloc('QA_RECT', 1)
+    try {
+      koffi.encode(slot, 'QA_RECT', { left: 0, top: 0, right: 0, bottom: 0 })
+      if (api.GetWindowRect(hwnd, slot) === false) return undefined
+      const rect = koffi.decode(slot, 'QA_RECT')
+      if (rect.right <= rect.left || rect.bottom <= rect.top) return undefined
+      return rect
     } finally {
       koffi.free(slot)
     }

@@ -11,7 +11,7 @@
  */
 
 import { sleep } from './util.mjs'
-import { wideString } from './win32.mjs'
+import { readWindowRect, wideString } from './win32.mjs'
 import { createSurface } from './layered.mjs'
 
 const GWLP_USERDATA = -21
@@ -62,6 +62,19 @@ export function createWindowKit(api) {
 
   const classRegistered = new Set()
 
+  /**
+   * 标准箭头光标。必须挂在窗口类上：
+   * 类里 `hCursor` 为空时，DefWindowProc 不会把光标复位，
+   * 于是我们自己 SetCursor 成手型之后就再也退不回去了。
+   */
+  const arrowCursor = (() => {
+    try {
+      return api.LoadCursorW(null, 32512 /* IDC_ARROW */)
+    } catch {
+      return null
+    }
+  })()
+
   function registerClass(className) {
     if (classRegistered.has(className)) return
     const instance = api.GetModuleHandleW(null)
@@ -73,7 +86,7 @@ export function createWindowKit(api) {
       cbWndExtra: 0,
       hInstance: instance,
       hIcon: null,
-      hCursor: null,
+      hCursor: arrowCursor,
       hbrBackground: null,
       lpszMenuName: null,
       lpszClassName: wideString(className),
@@ -157,6 +170,8 @@ export function createWindowKit(api) {
       onDown: options.onDown,
       onMouseMove: options.onMouseMove,
       onMouseLeave: options.onMouseLeave,
+      /** 按当前客户区坐标决定光标（每次 WM_SETCURSOR 实时调用）。 */
+      cursorFor: options.cursorFor,
       cursor: undefined,
       trackingLeave: false,
       onWheel: options.onWheel,
@@ -183,10 +198,25 @@ export function createWindowKit(api) {
             return 1
           case api.WM_NCHITTEST: {
             if (state.onHitTest === undefined) break
-            const point = decodeLParamPoint(lParam)
+            // lParam 是屏幕坐标；命中测试要的是客户区坐标。
+            const screenPoint = decodeLParamPoint(lParam)
+            const rect = readWindowRect(api, hwnd)
+            const point = rect === undefined
+              ? screenPoint
+              : { x: screenPoint.x - rect.left, y: screenPoint.y - rect.top }
             const code = state.onHitTest(point)
             if (typeof code === 'number') return code
             break
+          }
+          case api.WM_MOVE: {
+            // 系统拖动（标题栏 HTCAPTION）或 SetWindowPos 会移动窗口，
+            // 这里必须同步记录位置：分层窗口每次 render 都用 state.x/y 调
+            // UpdateLayeredWindow，位置过期会让窗口在下次重绘时"弹回"原处。
+            const value = Number(lParam)
+            state.x = (value << 16) >> 16
+            state.y = (value >> 16) & 0xffff
+            if (state.y > 0x7fff) state.y -= 0x10000
+            return 0
           }
           case api.WM_LBUTTONDOWN: {
             // 按下也记一笔：有些情况下只有 down 没有 up，日志能区分这两种。
@@ -221,11 +251,27 @@ export function createWindowKit(api) {
             return 0
           }
           case api.WM_SETCURSOR: {
-            if (state.cursor !== undefined && (Number(lParam) & 0xffff) === api.HTCLIENT) {
-              api.SetCursor(state.cursor)
-              return 1
+            // 只在客户区接管；非客户区（标题栏拖动、边框）交回系统。
+            if ((Number(lParam) & 0xffff) !== api.HTCLIENT) break
+            let cursor = state.cursor
+            // WM_SETCURSOR 早于 WM_MOUSEMOVE 到达，用缓存的悬停状态会慢一拍
+            // （光标停在上一个控件上）。这里按当前光标位置实时判定。
+            if (typeof state.cursorFor === 'function') {
+              try {
+                const raw = [0, 0]
+                api.GetCursorPos(raw)
+                const rect = readWindowRect(api, hwnd)
+                const point = rect === undefined
+                  ? { x: raw[0], y: raw[1] }
+                  : { x: raw[0] - rect.left, y: raw[1] - rect.top }
+                const live = state.cursorFor(point)
+                if (live !== undefined) cursor = live
+              } catch {
+                /* 用缓存值兜底 */
+              }
             }
-            break
+            api.SetCursor(cursor ?? arrowCursor)
+            return 1
           }
           case api.WM_LBUTTONUP: {
             const point = decodeLParamPoint(lParam)

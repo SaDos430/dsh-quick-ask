@@ -155,6 +155,10 @@ export function createWindowKit(api) {
       onHitTest: options.onHitTest,
       onClick: options.onClick,
       onDown: options.onDown,
+      onMouseMove: options.onMouseMove,
+      onMouseLeave: options.onMouseLeave,
+      cursor: undefined,
+      trackingLeave: false,
       onWheel: options.onWheel,
       onKey: options.onKey,
       handle(message, wParam, lParam) {
@@ -188,6 +192,40 @@ export function createWindowKit(api) {
             // 按下也记一笔：有些情况下只有 down 没有 up，日志能区分这两种。
             state.onDown?.(decodeLParamPoint(lParam))
             return 0
+          }
+          case api.WM_MOUSEMOVE: {
+            // TrackMouseEvent 是一次性的：每次进入窗口后要重新挂一次，
+            // 否则收不到 WM_MOUSELEAVE，"悬停"就永远退不掉。
+            if (!state.trackingLeave) {
+              state.trackingLeave = true
+              try {
+                const slot = api.koffi.alloc('QA_TRACKMOUSEEVENT', 1)
+                api.koffi.encode(slot, 'QA_TRACKMOUSEEVENT', {
+                  cbSize: api.koffi.sizeof('QA_TRACKMOUSEEVENT'),
+                  dwFlags: api.TME_LEAVE,
+                  hwndTrack: hwnd,
+                  dwHoverTime: 0,
+                })
+                api.TrackMouseEvent(slot)
+                api.koffi.free(slot)
+              } catch {
+                /* 挂不上就退回「移动时自己判断」 */
+              }
+            }
+            state.onMouseMove?.(decodeLParamPoint(lParam))
+            return 0
+          }
+          case api.WM_MOUSELEAVE: {
+            state.trackingLeave = false
+            state.onMouseLeave?.()
+            return 0
+          }
+          case api.WM_SETCURSOR: {
+            if (state.cursor !== undefined && (Number(lParam) & 0xffff) === api.HTCLIENT) {
+              api.SetCursor(state.cursor)
+              return 1
+            }
+            break
           }
           case api.WM_LBUTTONUP: {
             const point = decodeLParamPoint(lParam)
@@ -292,6 +330,10 @@ export function createWindowKit(api) {
         }
         api.InvalidateRect(hwnd, null, true)
         api.UpdateWindow(hwnd)
+      },
+      /** 设置悬停光标（传 undefined 恢复默认箭头）。 */
+      setCursor(cursor) {
+        state.cursor = cursor
       },
       setRegion(region) {
         api.SetWindowRgn(hwnd, region, true)

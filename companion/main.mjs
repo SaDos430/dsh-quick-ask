@@ -14,7 +14,7 @@ import { createApi, declareDpiAwareness, readWorkArea } from './win32.mjs'
 import { createWindowKit, runLoop } from './window.mjs'
 import { createGestureDetector } from './gesture.mjs'
 import { createSelectionReader } from './selection.mjs'
-import { createFontCache, drawPanel, drawToolbar, layoutPanel, layoutToolbar, setGdiplus } from './paint.mjs'
+import { createFontCache, drawPanel, drawToolbar, layoutPanel, layoutToolbar, panelHitTest, panelIsClickable, setGdiplus } from './paint.mjs'
 import { createGdiplus } from './gdiplus.mjs'
 import { sleep } from './util.mjs'
 
@@ -45,6 +45,14 @@ let toolbarRect = null
 /** 工具条出现时的前台窗口，切走就收起。 */
 let toolbarForeground = ''
 
+/** 手型光标（IDC_HAND），可点区域用。 */
+let handCursor
+try {
+  handCursor = api.LoadCursorW(null, 32649)
+} catch {
+  handCursor = undefined
+}
+
 /** 回答窗口的状态。 */
 const panel = {
   visible: false,
@@ -58,6 +66,8 @@ const panel = {
   input: '',
   inputFocused: false,
   expanded: false,
+  /** 当前悬停的可点区域 id（null = 不在任何可点区域上）。 */
+  hover: null,
 }
 
 let socket = null
@@ -178,6 +188,18 @@ const toolbar = kit.create({
   onHitTest() {
     return api.HTCLIENT
   },
+  onMouseMove() {
+    if (toolbarHover) return
+    toolbarHover = true
+    log('toolbar hover on')
+    toolbar.repaint()
+  },
+  onMouseLeave() {
+    if (!toolbarHover) return
+    toolbarHover = false
+    log('toolbar hover off')
+    toolbar.repaint()
+  },
   onDown(point) {
     log(`toolbar down at (${point.x},${point.y})`)
   },
@@ -185,6 +207,7 @@ const toolbar = kit.create({
     // 整个工具条只有一个动作：点哪儿都算「发给 Agent」。
     // 不做按钮矩形判定——边缘点偏一格就变成"点了没反应"，不值得。
     log(`toolbar up at (${point.x},${point.y})`)
+    toolbarHover = false
     onSendToAgent()
   },
 })
@@ -318,6 +341,9 @@ function onPointerDown(point) {
     point.x <= toolbarRect.x + toolbarRect.width &&
     point.y >= toolbarRect.y &&
     point.y <= toolbarRect.y + toolbarRect.height
+  log(
+    `pointer down (${point.x},${point.y}) rect=${toolbarRect.x},${toolbarRect.y},${toolbarRect.width},${toolbarRect.height} inside=${inside}`,
+  )
   if (!inside) hideToolbar('click-outside')
 }
 /* ------------------------------------------------------------------ */
@@ -336,31 +362,34 @@ const answerWindow = kit.create({
     drawPanel(api, hdc, { width, height, scale: panelScale(), fonts, state: panel })
   },
   onHitTest(point) {
-    // 头部当作标题栏，交给系统处理拖动。
-    const layout = layoutPanel(panelScale())
-    if (point.y < layout.header) return api.HTCAPTION
+    // 头部当作标题栏，交给系统处理拖动（× 除外，它要能点）。
+    if (panelHitTest(panelScale(), answerWindow.width, answerWindow.height, point) === 'header') {
+      return api.HTCAPTION
+    }
     return api.HTCLIENT
   },
+  onMouseMove(point) {
+    const id = panelHitTest(panelScale(), answerWindow.width, answerWindow.height, point)
+    const hover = id ?? null
+    const changed = hover !== panel.hover
+    panel.hover = hover
+    // 悬停光标：可点区域给手型
+    answerWindow.setCursor(panelIsClickable(hover) ? handCursor : undefined)
+    if (changed) answerWindow.repaint()
+  },
+  onMouseLeave() {
+    if (panel.hover === null) return
+    panel.hover = null
+    answerWindow.repaint()
+  },
   onClick(point) {
-    const layout = layoutPanel(panelScale())
-    const width = answerWindow.width
-    const height = answerWindow.height
-
-    if (point.y < layout.header) {
-      if (point.x >= width - layout.closeButton.right) {
-        closePanel()
-      }
+    const id = panelHitTest(panelScale(), answerWindow.width, answerWindow.height, point)
+    if (id === 'closeX') {
+      closePanel()
       return
     }
-
-    const footerTop = height - layout.footer
-    const inputRect = {
-      left: layout.pad,
-      top: footerTop + Math.round(8 * panelScale()),
-      right: width - layout.pad - Math.round(150 * panelScale()),
-      bottom: height - Math.round(8 * panelScale()),
-    }
-    if (point.y >= inputRect.top && point.y <= inputRect.bottom && point.x <= inputRect.right) {
+    if (id === 'header') return
+    if (id === 'input') {
       panel.inputFocused = true
       // 只有要打字时才抢焦点。
       try {
@@ -372,20 +401,9 @@ const answerWindow = kit.create({
       return
     }
     panel.inputFocused = false
-
-    // 底部三个按钮：复制 / 放大 / 关闭
-    const buttons = ['复制', '放大', '关闭']
-    const buttonWidth = Math.round(46 * panelScale())
-    let x = width - layout.pad
-    for (let i = buttons.length - 1; i >= 0; i--) {
-      x -= buttonWidth
-      if (point.x >= x && point.x <= x + buttonWidth && point.y >= footerTop + Math.round(8 * panelScale())) {
-        if (buttons[i] === '复制') copyAnswer()
-        else if (buttons[i] === '放大') toggleExpand()
-        else closePanel()
-        return
-      }
-    }
+    if (id === 'copy') copyAnswer()
+    else if (id === 'expand') toggleExpand()
+    else if (id === 'close') closePanel()
   },
   onWheel(delta) {
     const layout = layoutPanel(panelScale())
@@ -425,6 +443,8 @@ function showPanel() {
   const height = Math.round((panel.expanded ? 560 : 340) * scale)
   const { x, y } = panelPosition(width, height)
   answerWindow.show(x, y, width, height, Math.round(10 * scale))
+  // 新窗口刚出现时光标可能已经停在某个控件上，这里清一下等下一次 WM_MOUSEMOVE。
+  panel.hover = null
   // 故意**不**抢焦点：用户可能正在别处打字。只有点进追问框时才要焦点。
 }
 
@@ -450,6 +470,8 @@ function panelPosition(width, height) {
 
 function closePanel() {
   panel.visible = false
+  panel.hover = null
+  panel.inputFocused = false
   answerWindow.hide()
 }
 

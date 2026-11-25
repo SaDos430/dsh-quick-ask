@@ -89,6 +89,12 @@ export function createApi() {
   })
   // ---- 分层窗口（逐像素 alpha）用到的结构体 ----
   koffi.struct('QA_SIZE', { cx: 'int32', cy: 'int32' })
+  koffi.struct('QA_TRACKMOUSEEVENT', {
+    cbSize: 'uint32',
+    dwFlags: 'uint32',
+    hwndTrack: 'void*',
+    dwHoverTime: 'uint32',
+  })
   koffi.struct('QA_BLENDFUNCTION', {
     BlendOp: 'uint8',
     BlendFlags: 'uint8',
@@ -153,6 +159,10 @@ export function createApi() {
     WM_LBUTTONUP: 0x0202,
     WM_LBUTTONDOWN: 0x0201,
     WM_MOUSEMOVE: 0x0200,
+    WM_MOUSELEAVE: 0x02A3,
+    WM_SETCURSOR: 0x0020,
+    /** TrackMouseEvent 的 TME_LEAVE：鼠标离开窗口时发 WM_MOUSELEAVE。 */
+    TME_LEAVE: 0x00000002,
     WM_MOUSEWHEEL: 0x020A,
     WM_KEYDOWN: 0x0100,
     WM_CHAR: 0x0102,
@@ -260,6 +270,9 @@ export function createApi() {
     GetModuleHandleW: kernel32.func('void* __stdcall GetModuleHandleW(const uint16_t *name)'),
     SetTimer: user32.func('uintptr __stdcall SetTimer(void *hWnd, uintptr id, uint32 ms, void *callback)'),
     KillTimer: user32.func('bool __stdcall KillTimer(void *hWnd, uintptr id)'),
+    TrackMouseEvent: user32.func('bool __stdcall TrackMouseEvent(QA_TRACKMOUSEEVENT *event)'),
+    LoadCursorW: user32.func('void* __stdcall LoadCursorW(void *instance, intptr name)'),
+    SetCursor: user32.func('void* __stdcall SetCursor(void *cursor)'),
 
     CreateCompatibleDC: gdi32.func('void* __stdcall CreateCompatibleDC(void *hdc)'),
     CreateCompatibleBitmap: gdi32.func('void* __stdcall CreateCompatibleBitmap(void *hdc, int32_t width, int32_t height)'),

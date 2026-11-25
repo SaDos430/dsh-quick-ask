@@ -26,6 +26,10 @@ export const THEME = {
   selectionBg: rgb(0x1c, 0x1c, 0x1c),
   inputBg: rgb(0x12, 0x12, 0x12),
   codeBg: rgb(0x16, 0x16, 0x16),
+  // 悬停反馈：底色微微变浅、描边提亮。
+  hoverBg: rgb(0x22, 0x22, 0x22),
+  hoverBorder: rgb(0xb4, 0xb4, 0xb4),
+  hoverText: rgb(0xff, 0xff, 0xff),
   error: rgb(0xff, 0x6b, 0x6b),
 }
 
@@ -182,14 +186,14 @@ export function drawToolbar(api, hdc, { width, height, scale, fonts, hovering })
   const layout = layoutToolbar(scale)
   const inset = Math.max(1, Math.round(scale))
   // 先用边框色铺满整窗：窗口的 alpha 遮罩会把四角圆掉，露出来的这一圈就是描边。
-  fill(api, hdc, { left: 0, top: 0, right: width, bottom: height }, THEME.border)
-  // 再内缩 1px 铺底色，得到干净的 1px 浅灰边。
+  fill(api, hdc, { left: 0, top: 0, right: width, bottom: height }, hovering ? THEME.hoverBorder : THEME.border)
+  // 再内缩 1px 铺底色，得到干净的 1px 浅灰边；悬停时底色微微变浅。
   roundRect(
     api,
     hdc,
     { left: inset, top: inset, right: width - inset, bottom: height - inset },
     Math.max(1, Math.round((height - inset * 2) / 2)),
-    hovering ? THEME.bgHover : THEME.bg,
+    hovering ? THEME.hoverBg : THEME.bg,
   )
   drawText(
     api,
@@ -234,6 +238,80 @@ export function layoutPanel(scale) {
     expandButton: { left: 0, top: 0, right: 0, bottom: 0 },
     answer: { left: pad, top: 0, right: 0, bottom: 0 },
   }
+}
+
+/**
+ * 面板里各可点区域的实际几何。
+ *
+ * 绘制、命中测试、悬停判定**共用这一份**，避免出现「看起来在这儿、点了没反应」。
+ */
+export function panelGeometry(scale, width, height) {
+  const layout = layoutPanel(scale)
+  const inset = Math.max(1, Math.round(scale))
+  const pad = layout.pad
+  const footerTop = height - layout.footer
+  const rowTop = footerTop + Math.round(8 * scale)
+  const rowBottom = height - Math.round(8 * scale)
+  const buttonWidth = Math.round(46 * scale)
+
+  const buttons = []
+  let x = width - pad
+  const order = [
+    { id: 'close', label: '关闭' },
+    { id: 'expand', label: '放大' },
+    { id: 'copy', label: '复制' },
+  ]
+  for (const button of order) {
+    x -= buttonWidth
+    buttons.push({ ...button, rect: { left: x, top: rowTop, right: x + buttonWidth, bottom: rowBottom } })
+  }
+
+  return {
+    layout,
+    inset,
+    closeX: {
+      left: width - layout.closeButton.right,
+      top: 0,
+      right: width - inset,
+      bottom: layout.header,
+    },
+    input: {
+      left: pad,
+      top: rowTop,
+      right: width - pad - Math.round(150 * scale),
+      bottom: rowBottom,
+    },
+    buttons,
+    footerTop,
+  }
+}
+
+function inside(rect, point) {
+  return point.x >= rect.left && point.x <= rect.right && point.y >= rect.top && point.y <= rect.bottom
+}
+
+/**
+ * 命中测试：返回 'closeX' | 'header' | 'copy' | 'expand' | 'close' | 'input' | null。
+ *
+ * @param {number} scale
+ * @param {number} width
+ * @param {number} height
+ * @param {{x:number,y:number}} point 客户区坐标
+ */
+export function panelHitTest(scale, width, height, point) {
+  const geometry = panelGeometry(scale, width, height)
+  if (inside(geometry.closeX, point)) return 'closeX'
+  if (point.y < geometry.layout.header) return 'header'
+  for (const button of geometry.buttons) {
+    if (inside(button.rect, point)) return button.id
+  }
+  if (inside(geometry.input, point)) return 'input'
+  return null
+}
+
+/** 哪些区域算可点（用来决定是否换成手型光标）。 */
+export function panelIsClickable(id) {
+  return id === 'closeX' || id === 'copy' || id === 'expand' || id === 'close' || id === 'input'
 }
 
 /**
@@ -317,13 +395,30 @@ export function drawPanel(api, hdc, { width, height, scale, fonts, state }) {
     THEME.text,
     api.DT_LEFT | api.DT_VCENTER | api.DT_SINGLELINE | api.DT_NOPREFIX,
   )
+  // 头部 × 关闭：悬停时给一块浅浅的方底 + 更亮的字
+  const geometry = panelGeometry(scale, width, height)
+  const closeHover = state.hover === 'closeX'
+  if (closeHover) {
+    roundRect(
+      api,
+      hdc,
+      {
+        left: geometry.closeX.left + Math.round(4 * scale),
+        top: Math.round(6 * scale),
+        right: geometry.closeX.right - Math.round(4 * scale),
+        bottom: Math.round(geometry.layout.header - 6 * scale),
+      },
+      Math.round(5 * scale),
+      THEME.hoverBg,
+    )
+  }
   drawText(
     api,
     hdc,
     fonts.get(Math.round(16 * scale), api.FW_NORMAL, FONT_UI),
     '×',
     { left: width - layout.closeButton.right, top: 0, right: width - 2, bottom: layout.header - 1 },
-    THEME.muted,
+    closeHover ? THEME.hoverText : THEME.muted,
     api.DT_CENTER | api.DT_VCENTER | api.DT_SINGLELINE | api.DT_NOPREFIX,
   )
 
@@ -415,14 +510,16 @@ export function drawPanel(api, hdc, { width, height, scale, fonts, state }) {
     )
   }
 
-  // 底部输入条
-  const inputRect = {
-    left: layout.pad,
-    top: footerTop + Math.round(8 * scale),
-    right: width - layout.pad - Math.round(150 * scale),
-    bottom: height - Math.round(8 * scale),
-  }
-  roundRect(api, hdc, inputRect, Math.round(6 * scale), THEME.inputBg, THEME.borderDim)
+  // 底部输入条：悬停时底色与描边一起提亮
+  const inputHover = state.hover === 'input'
+  roundRect(
+    api,
+    hdc,
+    geometry.input,
+    Math.round(6 * scale),
+    inputHover ? THEME.hoverBg : THEME.inputBg,
+    inputHover ? THEME.hoverBorder : THEME.borderDim,
+  )
   const placeholder = state.input ?? ''
   drawText(
     api,
@@ -430,35 +527,38 @@ export function drawPanel(api, hdc, { width, height, scale, fonts, state }) {
     fonts.get(Math.round(13 * scale), api.FW_NORMAL, FONT_UI),
     placeholder === '' ? '追问…' : placeholder,
     {
-      left: inputRect.left + Math.round(8 * scale),
-      top: inputRect.top,
-      right: inputRect.right - Math.round(8 * scale),
-      bottom: inputRect.bottom - 1,
+      left: geometry.input.left + Math.round(8 * scale),
+      top: geometry.input.top,
+      right: geometry.input.right - Math.round(8 * scale),
+      bottom: geometry.input.bottom - 1,
     },
-    placeholder === '' ? THEME.muted : THEME.text,
+    placeholder === '' ? (inputHover ? THEME.text : THEME.muted) : THEME.text,
     api.DT_LEFT | api.DT_VCENTER | api.DT_SINGLELINE | api.DT_NOPREFIX,
   )
 
-  // 底部按钮：黑底、白字、浅灰圆角描边
-  const buttons = ['复制', '放大', '关闭']
-  const buttonWidth = Math.round(46 * scale)
-  let x = width - layout.pad
-  for (let i = buttons.length - 1; i >= 0; i--) {
-    x -= buttonWidth
-    const rect = {
-      left: x,
-      top: footerTop + Math.round(8 * scale),
-      right: x + buttonWidth,
-      bottom: height - Math.round(8 * scale),
-    }
-    roundRect(api, hdc, rect, Math.round(6 * scale), THEME.bg, THEME.borderDim)
+  // 底部按钮：黑底、白字、浅灰圆角描边；悬停时底色变浅、描边与文字提亮
+  for (const button of geometry.buttons) {
+    const hovered = state.hover === button.id
+    roundRect(
+      api,
+      hdc,
+      button.rect,
+      Math.round(6 * scale),
+      hovered ? THEME.hoverBg : THEME.bg,
+      hovered ? THEME.hoverBorder : THEME.borderDim,
+    )
     drawText(
       api,
       hdc,
       fonts.get(Math.round(12 * scale), api.FW_NORMAL, FONT_UI),
-      buttons[i],
-      { left: rect.left, top: rect.top, right: rect.right - 1, bottom: rect.bottom - 1 },
-      THEME.muted,
+      button.label,
+      {
+        left: button.rect.left,
+        top: button.rect.top,
+        right: button.rect.right - 1,
+        bottom: button.rect.bottom - 1,
+      },
+      hovered ? THEME.hoverText : THEME.muted,
       api.DT_CENTER | api.DT_VCENTER | api.DT_SINGLELINE | api.DT_NOPREFIX,
     )
   }

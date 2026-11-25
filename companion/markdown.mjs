@@ -1,32 +1,148 @@
 /**
- * 轻量 Markdown 渲染：把模型输出拆成「行 + 样式」。
+ * Markdown 解析：把模型输出拆成「行」，每行再由若干**内联片段（run）**组成。
  *
- * 不追求完整 CommonMark，只保留阅读技术回答时真正用得上的结构：
- * 标题、列表、代码块、行内代码、粗体、引用、分隔线。
+ * 为什么不是整行一个字体：`**粗体**`、`*斜体*`、`` `代码` `` 在一行里混排是常态，
+ * 整行用一个字体就会把这些标记当成正文显示。
  *
- * 样式是**行级**的：一行里只用一个字体。这样自动换行可以直接交给
- * DrawTextW 的 DT_WORDBREAK，不需要自己做分段换行。
+ * 支持：标题、有序/无序列表（含复选框）、引用、代码块、分隔线、表格、
+ * 链接（显示文字）、行内粗体/斜体/删除线/代码。
+ *
+ * 公式不做真正的排版，但会把常见 LaTeX 命令换成 Unicode 近似，
+ * 让 `$\vec{L} = \vec{r} \times \vec{p}$` 至少读成 `L = r × p`。
  */
 
-/**
- * @typedef {'heading'|'subheading'|'bullet'|'ordered'|'code'|'quote'|'rule'|'text'|'blank'} LineKind
- * @typedef {{ kind: LineKind, text: string, indent: number, marker: string, level: number }} Line
- */
-
-/** 去掉行内标记，但保留可读性。 */
-function stripInline(text) {
-  return text
-    .replace(/`([^`]+)`/g, '$1')
-    .replace(/\*\*([^*]+)\*\*/g, '$1')
-    .replace(/(^|[^*])\*([^*]+)\*/g, '$1$2')
-    .replace(/~~([^~]+)~~/g, '$1')
-    .replace(/\[([^\]]+)\]\(([^)]+)\)/g, '$1')
-    .replace(/\\([\\`*_{}[\]()#+\-.!])/g, '$1')
-    .trimEnd()
+/** 一行里的一个内联片段。 */
+export function run(text, style = {}) {
+  return {
+    text,
+    bold: style.bold === true,
+    italic: style.italic === true,
+    code: style.code === true,
+    strike: style.strike === true,
+    link: style.link === true,
+  }
 }
 
 /**
- * 把 Markdown 文本拆成行列表。
+ * @typedef {{ kind: string, runs: Array<ReturnType<typeof run>>, indent: number,
+ *   level: number, marker: string, mono: boolean, cells?: string[] }} Line
+ */
+
+/* ------------------------------------------------------------------ */
+/* LaTeX → 可读文本                                                     */
+/* ------------------------------------------------------------------ */
+
+const LATEX_SYMBOLS = [
+  ['\\times', '×'], ['\\cdot', '·'], ['\\div', '÷'], ['\\pm', '±'], ['\\mp', '∓'],
+  ['\\le', '≤'], ['\\leq', '≤'], ['\\ge', '≥'], ['\\geq', '≥'], ['\\ne', '≠'], ['\\neq', '≠'],
+  ['\\approx', '≈'], ['\\equiv', '≡'], ['\\propto', '∝'], ['\\infty', '∞'],
+  ['\\rightarrow', '→'], ['\\to', '→'], ['\\leftarrow', '←'], ['\\Rightarrow', '⇒'],
+  ['\\partial', '∂'], ['\\nabla', '∇'], ['\\sum', 'Σ'], ['\\prod', 'Π'], ['\\int', '∫'],
+  ['\\alpha', 'α'], ['\\beta', 'β'], ['\\gamma', 'γ'], ['\\delta', 'δ'], ['\\Delta', 'Δ'],
+  ['\\epsilon', 'ε'], ['\\varepsilon', 'ε'], ['\\zeta', 'ζ'], ['\\eta', 'η'],
+  ['\\theta', 'θ'], ['\\Theta', 'Θ'], ['\\kappa', 'κ'], ['\\lambda', 'λ'], ['\\Lambda', 'Λ'],
+  ['\\mu', 'μ'], ['\\nu', 'ν'], ['\\xi', 'ξ'], ['\\pi', 'π'], ['\\Pi', 'Π'],
+  ['\\rho', 'ρ'], ['\\sigma', 'σ'], ['\\Sigma', 'Σ'], ['\\tau', 'τ'], ['\\phi', 'φ'],
+  ['\\varphi', 'φ'], ['\\Phi', 'Φ'], ['\\chi', 'χ'], ['\\psi', 'ψ'], ['\\Psi', 'Ψ'],
+  ['\\omega', 'ω'], ['\\Omega', 'Ω'], ['\\hbar', 'ℏ'], ['\\ell', 'ℓ'],
+  ['\\quad', '  '], ['\\qquad', '    '], ['\\,', ' '], ['\\;', ' '], ['\\!', ''],
+]
+
+/** 把一段 LaTeX 命令换成 Unicode 近似；不是排版，只是让它可读。 */
+export function latexToText(input) {
+  let text = input
+  // \frac{a}{b} → (a)/(b)，最多处理两层嵌套
+  for (let pass = 0; pass < 2; pass++) {
+    text = text.replace(/\\frac\s*\{([^{}]*)\}\s*\{([^{}]*)\}/g, '($1)/($2)')
+  }
+  text = text.replace(/\\sqrt\s*\{([^{}]*)\}/g, '√($1)')
+  text = text.replace(/\\text\s*\{([^{}]*)\}/g, '$1')
+  text = text.replace(/\\(vec|mathbf|mathrm|mathit|mathcal|mathbb|operatorname)\s*\{([^{}]*)\}/g,
+    (_all, _cmd, body) => body)
+  text = text.replace(/\\(hat|bar|tilde|dot|ddot)\s*\{([^{}]*)\}/g, (_all, cmd, body) => {
+    const diacritic = { hat: '\u0302', bar: '\u0304', tilde: '\u0303', dot: '\u0307', ddot: '\u0308' }[cmd]
+    return diacritic === undefined ? body : `${body}${diacritic}`
+  })
+  for (const [command, symbol] of LATEX_SYMBOLS) {
+    text = text.split(command).join(symbol)
+  }
+  // 剩下的 \left \right 之类
+  text = text.replace(/\\(left|right|big|Big|bigg|Bigg)\b/g, '')
+  text = text.replace(/\\\\/g, ' ')
+  // 去掉残留的单个反斜杠命令名
+  text = text.replace(/\\([A-Za-z]+)/g, '$1')
+  return text
+}
+
+/** 处理 `$...$` / `$$...$$`：去掉定界符并把命令换成 Unicode。 */
+function stripMath(text) {
+  if (typeof text !== 'string' || text.indexOf('$') < 0) return text
+  return text
+    .replace(/\$\$([\s\S]*?)\$\$/g, (_all, body) => latexToText(body))
+    .replace(/\$([^$\n]+)\$/g, (_all, body) => latexToText(body))
+}
+
+/* ------------------------------------------------------------------ */
+/* 行内解析                                                            */
+/* ------------------------------------------------------------------ */
+
+/**
+ * 把一行文本拆成内联片段：粗体、斜体、删除线、行内代码、链接。
+ * @returns {Array<ReturnType<typeof run>>}
+ */
+export function parseInline(input) {
+  const text = stripMath(input)
+  /** @type {Array<ReturnType<typeof run>>} */
+  const runs = []
+  if (text === '') return runs
+
+  // 行内代码优先切分，避免代码里的 ** 被当成粗体
+  const parts = text.split(/(`[^`]*`)/g)
+  for (const part of parts) {
+    if (part === '') continue
+    if (part.startsWith('`') && part.endsWith('`') && part.length >= 2) {
+      runs.push(run(part.slice(1, -1), { code: true }))
+      continue
+    }
+    // 链接 [text](url) → 只显示 text，按链接样式
+    const pieces = part.split(/(\[[^\]]*\]\([^)]*\))/g)
+    for (const piece of pieces) {
+      if (piece === '') continue
+      const link = /^\[([^\]]*)\]\(([^)]*)\)$/.exec(piece)
+      if (link !== null) {
+        runs.push(run(link[1], { link: true }))
+        continue
+      }
+      // 粗体 / 斜体 / 删除线
+      const pattern = /(\*\*[^*]+\*\*|__[^_]+__|\*[^*\n]+\*|_[^_\n]+_|~~[^~]+~~)/g
+      let last = 0
+      let match
+      while ((match = pattern.exec(piece)) !== null) {
+        if (match.index > last) runs.push(run(piece.slice(last, match.index)))
+        const token = match[0]
+        if (token.startsWith('**') || token.startsWith('__')) {
+          runs.push(run(token.slice(2, -2), { bold: true }))
+        } else if (token.startsWith('~~')) {
+          runs.push(run(token.slice(2, -2), { strike: true }))
+        } else {
+          runs.push(run(token.slice(1, -1), { italic: true }))
+        }
+        last = match.index + token.length
+      }
+      if (last < piece.length) runs.push(run(piece.slice(last)))
+    }
+  }
+  return runs.filter((item) => item.text !== '')
+}
+
+/* ------------------------------------------------------------------ */
+/* 块级解析                                                            */
+/* ------------------------------------------------------------------ */
+
+const BLANK = () => ({ kind: 'blank', runs: [], indent: 0, level: 0, marker: '', mono: false })
+
+/**
+ * 把 Markdown 拆成行。
  * @param {string} text
  * @returns {Line[]}
  */
@@ -37,25 +153,51 @@ export function renderMarkdown(text) {
   const lines = []
   let inCode = false
   let orderedIndex = 0
+  let pendingTable = []
+
+  const flushTable = () => {
+    if (pendingTable.length === 0) return
+    const rows = pendingTable
+    pendingTable = []
+    for (const cells of rows) {
+      lines.push({
+        kind: 'table-row',
+        runs: cells.map((cell) => run(cell)),
+        indent: 0,
+        level: 0,
+        marker: '',
+        mono: true,
+        cells,
+      })
+    }
+  }
 
   for (const line of raw) {
     const trimmed = line.trimEnd()
 
     if (trimmed.trim().startsWith('```')) {
+      flushTable()
       inCode = !inCode
       continue
     }
     if (inCode) {
-      lines.push({ kind: 'code', text: trimmed, indent: 0, marker: '', level: 0 })
+      lines.push({ kind: 'code', runs: [run(trimmed)], indent: 0, level: 0, marker: '', mono: true })
       continue
     }
 
+    // 表格：连续的 | ... | 行
+    if (/^\s*\|.*\|\s*$/.test(trimmed)) {
+      const cells = trimmed.trim().replace(/^\||\|$/g, '').split('|').map((cell) => cell.trim())
+      // 分隔行 |---|---| 跳过
+      if (cells.every((cell) => /^:?-{2,}:?$/.test(cell) || cell === '')) continue
+      pendingTable.push(cells.map((cell) => stripMath(cell).replace(/\*\*([^*]+)\*\*/g, '$1').replace(/`([^`]+)`/g, '$1')))
+      continue
+    }
+    flushTable()
+
     if (trimmed.trim() === '') {
-      // 连续空行只留一个，避免回答里大量空行把窗口撑得很松。
       const last = lines[lines.length - 1]
-      if (last !== undefined && last.kind !== 'blank') {
-        lines.push({ kind: 'blank', text: '', indent: 0, marker: '', level: 0 })
-      }
+      if (last !== undefined && last.kind !== 'blank') lines.push(BLANK())
       orderedIndex = 0
       continue
     }
@@ -65,10 +207,24 @@ export function renderMarkdown(text) {
       const level = heading[1].length
       lines.push({
         kind: level <= 2 ? 'heading' : 'subheading',
-        text: stripInline(heading[2]),
+        runs: parseInline(heading[2]).map((item) => ({ ...item, bold: true })),
         indent: 0,
-        marker: '',
         level,
+        marker: '',
+        mono: false,
+      })
+      continue
+    }
+
+    const task = /^(\s*)[-*+]\s+\[([ xX])\]\s+(.*)$/.exec(trimmed)
+    if (task !== null) {
+      lines.push({
+        kind: 'task',
+        runs: parseInline(task[3]),
+        indent: Math.min(3, Math.floor(task[1].length / 2)),
+        level: 0,
+        marker: task[2].toLowerCase() === 'x' ? '☑ ' : '☐ ',
+        mono: false,
       })
       continue
     }
@@ -77,10 +233,11 @@ export function renderMarkdown(text) {
     if (bullet !== null) {
       lines.push({
         kind: 'bullet',
-        text: stripInline(bullet[2]),
+        runs: parseInline(bullet[2]),
         indent: Math.min(3, Math.floor(bullet[1].length / 2)),
-        marker: '• ',
         level: 0,
+        marker: '• ',
+        mono: false,
       })
       continue
     }
@@ -90,10 +247,11 @@ export function renderMarkdown(text) {
       orderedIndex = Number(ordered[2]) || orderedIndex + 1
       lines.push({
         kind: 'ordered',
-        text: stripInline(ordered[3]),
+        runs: parseInline(ordered[3]),
         indent: Math.min(3, Math.floor(ordered[1].length / 2)),
-        marker: `${orderedIndex}. `,
         level: 0,
+        marker: `${orderedIndex}. `,
+        mono: false,
       })
       continue
     }
@@ -102,22 +260,24 @@ export function renderMarkdown(text) {
     if (quote !== null) {
       lines.push({
         kind: 'quote',
-        text: stripInline(quote[2]),
+        runs: parseInline(quote[2]),
         indent: 0,
-        marker: '│ ',
         level: 0,
+        marker: '│ ',
+        mono: false,
       })
       continue
     }
 
     if (/^\s*([-*_])\s*\1\s*\1[\s\-*_]*$/.test(trimmed)) {
-      lines.push({ kind: 'rule', text: '', indent: 0, marker: '', level: 0 })
+      lines.push({ kind: 'rule', runs: [], indent: 0, level: 0, marker: '', mono: false })
       continue
     }
 
-    lines.push({ kind: 'text', text: stripInline(trimmed), indent: 0, marker: '', level: 0 })
+    lines.push({ kind: 'text', runs: parseInline(trimmed), indent: 0, level: 0, marker: '', mono: false })
   }
 
+  flushTable()
   while (lines.length > 0 && lines[lines.length - 1].kind === 'blank') lines.pop()
   return lines
 }

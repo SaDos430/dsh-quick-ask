@@ -32,6 +32,7 @@ export const THEME = {
   hoverText: rgb(0xff, 0xff, 0xff),
   scrollTrack: rgb(0x14, 0x14, 0x14),
   scrollThumb: rgb(0x5c, 0x5c, 0x5c),
+  link: rgb(0x6a, 0xb0, 0xff),
   error: rgb(0xff, 0x6b, 0x6b),
 }
 
@@ -47,8 +48,8 @@ const FONT_MONO = 'Cascadia Mono'
 export function createFontCache(api) {
   const cache = new Map()
   return {
-    get(size, weight, family) {
-      const key = `${size}|${weight}|${family}`
+    get(size, weight, family, italic = false, strike = false) {
+      const key = `${size}|${weight}|${family}|${italic ? 1 : 0}|${strike ? 1 : 0}`
       const hit = cache.get(key)
       if (hit !== undefined) return hit
       const font = api.CreateFontW(
@@ -57,9 +58,9 @@ export function createFontCache(api) {
         0,
         0,
         weight,
+        italic ? 1 : 0,
         0,
-        0,
-        0,
+        strike ? 1 : 0,
         api.DEFAULT_CHARSET,
         api.OUT_DEFAULT_PRECIS,
         api.CLIP_DEFAULT_PRECIS,
@@ -83,6 +84,36 @@ export function createFontCache(api) {
       cache.clear()
     },
   }
+}
+
+/**
+ * 单个字符的宽度。
+ *
+ * 为什么要自己量：`DT_WORDBREAK` 只在**空格**处断行，中文整段没有空格，
+ * 于是长句会直接溢出被裁掉。自己按字符累加宽度才能正确换行。
+ * 量过的字符缓存起来，避免长文本反复调 GDI。
+ */
+const charWidthCache = new Map()
+
+function charWidth(api, hdc, font, ch) {
+  const key = `${font}|${ch}`
+  const hit = charWidthCache.get(key)
+  if (hit !== undefined) return hit
+  const slot = api.koffi.alloc('QA_SIZE', 1)
+  let width = 0
+  const old = api.SelectObject(hdc, font)
+  try {
+    api.koffi.encode(slot, 'QA_SIZE', { cx: 0, cy: 0 })
+    api.GetTextExtentPoint32W(hdc, wideString(ch), ch.length, slot)
+    width = api.koffi.decode(slot, 'QA_SIZE').cx
+  } catch {
+    width = 0
+  } finally {
+    api.SelectObject(hdc, old)
+    api.koffi.free(slot)
+  }
+  charWidthCache.set(key, width)
+  return width
 }
 
 function fill(api, hdc, rect, color) {
@@ -340,52 +371,124 @@ export function panelIsClickable(id) {
 }
 
 /**
- * 计算回答正文区的排版。
- * @returns {{ lines: Array<{ kind: string, text: string, y: number, height: number }>, totalHeight: number }}
+ * 计算回答正文区的排版：把每一行拆成内联片段，再按**字符宽度**折行。
+ *
+ * @returns {{ lines: Array<any>, totalHeight: number }}
  */
 export function layoutAnswer(api, hdc, fonts, scale, text, areaWidth) {
   const bodySize = Math.round(14 * scale)
   const codeSize = Math.round(13 * scale)
-  const lines = renderMarkdown(text)
+  const blocks = renderMarkdown(text)
   const out = []
   let y = 0
-  for (const line of lines) {
-    if (line.kind === 'blank') {
+
+  for (const block of blocks) {
+    if (block.kind === 'blank') {
       y += Math.round(8 * scale)
       continue
     }
-    if (line.kind === 'rule') {
+    if (block.kind === 'rule') {
+      out.push({ kind: 'rule', y, height: Math.max(1, Math.round(1 * scale)) })
       y += Math.round(10 * scale)
-      out.push({ kind: 'rule', text: '', y, height: Math.round(1 * scale) })
       continue
     }
-    const isCode = line.kind === 'code'
-    const isHeading = line.kind === 'heading' || line.kind === 'subheading'
-    let size = isCode ? codeSize : bodySize
-    if (isHeading) size = Math.round((line.kind === 'heading' ? 17 : 15) * scale)
-    const family = isCode ? FONT_MONO : FONT_UI
-    const weight = isHeading ? api.FW_BOLD : api.FW_NORMAL
-    const indent =
-      Math.round((line.indent * 16 + (line.kind === 'bullet' || line.kind === 'ordered' ? 16 : 0)) * scale)
-    const content = line.marker + line.text
-    const font = fonts.get(size, weight, family)
-    const height = Math.max(
-      Math.round(size * 1.5),
-      measureHeight(api, hdc, font, content, Math.max(40, areaWidth - indent), api.DT_LEFT | api.DT_WORDBREAK),
+
+    const isCode = block.kind === 'code'
+    const isTable = block.kind === 'table-row'
+    const isHeading = block.kind === 'heading' || block.kind === 'subheading'
+    let size = isCode || isTable ? codeSize : bodySize
+    if (isHeading) size = Math.round((block.kind === 'heading' ? 17 : 15) * scale)
+    const family = isCode || isTable ? FONT_MONO : FONT_UI
+    const baseWeight = isHeading ? api.FW_BOLD : api.FW_NORMAL
+    const lineHeight = Math.max(Math.round(size * 1.5), Math.round(size + 4 * scale))
+
+    const indent = Math.round(
+      (block.indent * 16 + (block.kind === 'bullet' || block.kind === 'ordered' || block.kind === 'task' ? 16 : 0)) *
+        scale,
     )
-    out.push({
-      kind: line.kind,
-      text: content,
-      y,
-      height,
-      indent,
-      font,
+    const maxWidth = Math.max(40, areaWidth - indent)
+
+    // 组装这一行的片段（前缀标记 + 内联 run）
+    /** @type {Array<{text:string,bold:boolean,italic:boolean,code:boolean,strike:boolean,link:boolean}>} */
+    const pieces = []
+    if (block.marker !== '') {
+      pieces.push({ text: block.marker, bold: false, italic: false, code: block.mono === true, strike: false, link: false })
+    }
+    for (const item of block.runs ?? []) {
+      pieces.push({
+        text: item.text,
+        bold: item.bold === true || isHeading,
+        italic: item.italic === true,
+        code: item.code === true || isCode,
+        strike: item.strike === true,
+        link: item.link === true,
+      })
+    }
+
+    const wrapped = wrapPieces(api, hdc, fonts, pieces, {
       size,
-      isCode,
+      family,
+      baseWeight,
+      maxWidth,
+      blockWeight: baseWeight,
     })
-    y += height
+
+    for (const visual of wrapped) {
+      out.push({
+        kind: block.kind,
+        y,
+        height: lineHeight,
+        indent,
+        runs: visual,
+        isCode: isCode || isTable,
+        quote: block.kind === 'quote',
+      })
+      y += lineHeight
+    }
+    if (isCode || isTable) y += Math.round(2 * scale)
   }
+
   return { lines: out, totalHeight: y }
+}
+
+/**
+ * 把一行片段按字符宽度折成若干视觉行。
+ *
+ * 每个视觉行是一组 `{ text, font, x, width, link }`，绘制时逐段推进即可。
+ */
+function wrapPieces(api, hdc, fonts, pieces, options) {
+  const { size, family, baseWeight, maxWidth } = options
+  /** @type {Array<Array<{text:string,font:any,x:number,width:number,link:boolean}>>} */
+  const visualLines = []
+  let current = []
+  let x = 0
+
+  const pushLine = () => {
+    if (current.length > 0) visualLines.push(current)
+    current = []
+    x = 0
+  }
+
+  for (const piece of pieces) {
+    const weight = piece.bold ? api.FW_BOLD : baseWeight
+    const font = fonts.get(size, weight, piece.code ? FONT_MONO : family, piece.italic, piece.strike)
+    // 用 Array.from 保留代理对，避免把 emoji 拆成半个码元
+    for (const ch of Array.from(piece.text)) {
+      const width = charWidth(api, hdc, font, ch)
+      if (x + width > maxWidth && x > 0) pushLine()
+      const last = current[current.length - 1]
+      if (last !== undefined && last.font === font && last.link === piece.link) {
+        last.text += ch
+        last.width += width
+      } else {
+        current.push({ text: ch, font, x, width, link: piece.link })
+      }
+      x += width
+    }
+  }
+  pushLine()
+  if (visualLines.length === 0) visualLines.push([])
+  return visualLines
 }
 
 export function drawPanel(api, hdc, { width, height, scale, fonts, state }) {
@@ -508,7 +611,7 @@ export function drawPanel(api, hdc, { width, height, scale, fonts, state }) {
       api.DeleteObject(pen)
       continue
     }
-    const color = line.kind === 'quote' ? THEME.muted : THEME.text
+    const color = line.quote === true ? THEME.muted : THEME.text
     if (line.isCode === true) {
       fill(api, hdc, {
         left: answerRect.left + line.indent,
@@ -517,20 +620,31 @@ export function drawPanel(api, hdc, { width, height, scale, fonts, state }) {
         bottom: Math.round(y + line.height),
       }, THEME.codeBg)
     }
-    drawText(
-      api,
-      hdc,
-      line.font,
-      line.text,
-      {
-        left: answerRect.left + line.indent + (line.isCode === true ? Math.round(8 * scale) : 0),
-        top: Math.round(y),
-        right: textRight,
-        bottom: Math.round(y + line.height),
-      },
-      color,
-      api.DT_LEFT | api.DT_WORDBREAK | api.DT_NOPREFIX,
-    )
+    // 每个视觉行已经按字符宽度折好，逐段按 x 偏移画，不再依赖 DT_WORDBREAK。
+    const baseX = answerRect.left + line.indent + (line.isCode === true ? Math.round(8 * scale) : 0)
+    for (const run of line.runs) {
+      const runColor = run.link === true ? THEME.link : color
+      api.SetBkMode(hdc, api.TRANSPARENT)
+      api.SetTextColor(hdc, runColor)
+      const old = api.SelectObject(hdc, run.font)
+      try {
+        const buffer = wideString(run.text)
+        api.DrawTextW(
+          hdc,
+          buffer,
+          run.text.length,
+          {
+            left: Math.round(baseX + run.x),
+            top: Math.round(y),
+            right: Math.round(baseX + run.x + run.width + 2),
+            bottom: Math.round(y + line.height),
+          },
+          api.DT_LEFT | api.DT_SINGLELINE | api.DT_VCENTER | api.DT_NOPREFIX,
+        )
+      } finally {
+        api.SelectObject(hdc, old)
+      }
+    }
   }
   api.RestoreDC(hdc, saved)
 

@@ -304,6 +304,9 @@ export function createApi() {
         ' int32_t weight, uint32 italic, uint32 underline, uint32 strikeOut, uint32 charSet,' +
         ' uint32 outputPrecision, uint32 clipPrecision, uint32 quality, uint32 pitchAndFamily, const uint16_t *face)',
     ),
+    GetTextExtentPoint32W: gdi32.func(
+      'bool __stdcall GetTextExtentPoint32W(void *hdc, const uint16_t *text, int count, QA_SIZE *size)',
+    ),
     SetBkMode: gdi32.func('int __stdcall SetBkMode(void *hdc, int mode)'),
     SetTextColor: gdi32.func('uint32 __stdcall SetTextColor(void *hdc, uint32 color)'),
     DrawTextW: user32.func(

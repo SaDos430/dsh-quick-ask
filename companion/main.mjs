@@ -845,6 +845,25 @@ if (process.env.DSH_QA_SELFTEST !== undefined) {
   }, 4500)
 }
 
+/**
+ * 收尾检查：如果正在拖滚动条/拖边缘，但左键其实已经松开，就结束拖动。
+ *
+ * 没有这一步的话：在窗口**外面**松手时收不到 WM_LBUTTONUP，
+ * dragThumb/resize 会一直挂在那儿，之后光移动鼠标就会继续缩放窗口。
+ */
+function releaseStuckDrag() {
+  if (panel.resize === null && panel.dragThumb === null) return
+  const down = (Number(api.GetAsyncKeyState(0x01)) & 0x8000) !== 0
+  if (down) return
+  if (panel.resize !== null) {
+    log('resize released (button up outside the window)')
+    panel.resize = null
+  }
+  if (panel.dragThumb !== null) {
+    panel.dragThumb = null
+  }
+}
+
 let lastTick = Date.now()
 
 /**
@@ -876,6 +895,7 @@ await runLoop(kit, async () => {
   if (!panel.visible) gesture.tick()
   checkAskTrigger()
   checkToolbarDismissal()
+  releaseStuckDrag()
   if (toolbarVisible && now - toolbarShownAt > TOOLBAR_TIMEOUT_MS) hideToolbar('timeout')
   lastTick = now
 }, 12)

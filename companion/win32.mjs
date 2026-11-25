@@ -1,0 +1,308 @@
+/**
+ * Win32 绑定层：koffi FFI + 一层薄封装。
+ *
+ * 只依赖 koffi 一个原生模块，而 koffi **不在插件依赖里** —— 它从 DSH 安装目录借
+ * （`DSH_QA_HOST_ENTRY` 指向宿主 CLI 入口，沿目录往上找到 node_modules/koffi）。
+ * 这样装插件时不需要任何构建脚本授权。
+ */
+
+import { createRequire } from 'node:module'
+import fs from 'node:fs'
+import path from 'node:path'
+
+const require = createRequire(import.meta.url)
+
+/** 沿目录往上找 `node_modules/koffi`，返回包目录。 */
+function findKoffiPackage(startPath) {
+  const candidates = []
+  if (startPath) {
+    let dir = path.dirname(path.resolve(startPath))
+    for (let i = 0; i < 12; i++) {
+      candidates.push(path.join(dir, 'node_modules', 'koffi'))
+      const parent = path.dirname(dir)
+      if (parent === dir) break
+      dir = parent
+    }
+  }
+  for (const dir of candidates) {
+    try {
+      if (fs.existsSync(path.join(dir, 'package.json'))) return dir
+    } catch {
+      /* keep looking */
+    }
+  }
+  return undefined
+}
+
+let koffiInstance
+
+/** 载入 koffi。找不到就抛错，由伴生进程上报给宿主。 */
+export function loadKoffi() {
+  if (koffiInstance !== undefined) return koffiInstance
+  const packageDir = findKoffiPackage(process.env.DSH_QA_HOST_ENTRY)
+  try {
+    if (packageDir !== undefined) {
+      const entry = path.join(packageDir, 'index.js')
+      koffiInstance = require(entry)
+    } else {
+      koffiInstance = require('koffi')
+    }
+  } catch (error) {
+    throw new Error(
+      `koffi 不可用（${error instanceof Error ? error.message : String(error)}）。` +
+        '它应当来自 DSH 安装目录下的 node_modules/koffi。',
+    )
+  }
+  return koffiInstance
+}
+
+const DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2 = -4
+
+/**
+ * 建立 Win32 API 绑定。
+ *
+ * 所有坐标一律使用**物理像素**：伴生进程自己声明 PER_MONITOR_AWARE_V2，
+ * 于是 GetCursorPos 与 UI Automation 的矩形都在同一坐标系里，不需要再做 DIP 换算
+ * （dsh-orb 需要换算，是因为它把坐标交给了用 DIP 的 Electron）。
+ */
+export function createApi() {
+  const koffi = loadKoffi()
+  const user32 = koffi.load('user32.dll')
+  const gdi32 = koffi.load('gdi32.dll')
+  const kernel32 = koffi.load('kernel32.dll')
+
+  koffi.struct('QA_POINT', { x: 'int32', y: 'int32' })
+  koffi.struct('QA_RECT', { left: 'int32', top: 'int32', right: 'int32', bottom: 'int32' })
+  koffi.struct('QA_MONITORINFO', {
+    cbSize: 'uint32',
+    rcMonitor: 'QA_RECT',
+    rcWork: 'QA_RECT',
+    dwFlags: 'uint32',
+  })
+  koffi.struct('QA_MSG', {
+    hwnd: 'void*',
+    message: 'uint32',
+    wParam: 'uintptr',
+    lParam: 'intptr',
+    time: 'uint32',
+    pt: 'QA_POINT',
+  })
+  koffi.struct('QA_WNDCLASSEX', {
+    cbSize: 'uint32',
+    style: 'uint32',
+    lpfnWndProc: 'void*',
+    cbClsExtra: 'int32',
+    cbWndExtra: 'int32',
+    hInstance: 'void*',
+    hIcon: 'void*',
+    hCursor: 'void*',
+    hbrBackground: 'void*',
+    lpszMenuName: 'uint16*',
+    lpszClassName: 'uint16*',
+    hIconSm: 'void*',
+  })
+
+  const api = {
+    koffi,
+
+    // ---- DPI / 窗口样式常量 ----
+    WS_POPUP: 0x80000000,
+    WS_VISIBLE: 0x10000000,
+    WS_CHILD: 0x40000000,
+    WS_CLIPCHILDREN: 0x02000000,
+    WS_EX_LAYERED: 0x00080000,
+    WS_EX_TOOLWINDOW: 0x00000080,
+    WS_EX_TOPMOST: 0x00000008,
+    WS_EX_NOACTIVATE: 0x08000000,
+    SW_SHOWNOACTIVATE: 4,
+    SW_HIDE: 0,
+    HWND_TOPMOST: -1,
+    SWP_NOSIZE: 0x0001,
+    SWP_NOMOVE: 0x0002,
+    SWP_NOACTIVATE: 0x0010,
+    SWP_SHOWWINDOW: 0x0040,
+
+    // ---- 窗口过程与消息 ----
+    WM_DESTROY: 0x0002,
+    WM_CLOSE: 0x0010,
+    WM_PAINT: 0x000F,
+    WM_ERASEBKGND: 0x0014,
+    WM_NCHITTEST: 0x0084,
+    WM_NCLBUTTONDOWN: 0x00A1,
+    WM_LBUTTONUP: 0x0202,
+    WM_LBUTTONDOWN: 0x0201,
+    WM_MOUSEMOVE: 0x0200,
+    WM_MOUSEWHEEL: 0x020A,
+    WM_KEYDOWN: 0x0100,
+    WM_CHAR: 0x0102,
+    WM_TIMER: 0x0113,
+    WM_QUIT: 0x0012,
+    HTCLIENT: 1,
+    HTCAPTION: 2,
+    HTLEFT: 10,
+    HTRIGHT: 11,
+    HTTOP: 12,
+    HTTOPLEFT: 13,
+    HTTOPRIGHT: 14,
+    HTBOTTOM: 15,
+    HTBOTTOMLEFT: 16,
+    HTBOTTOMRIGHT: 17,
+
+    // ---- GDI ----
+    TRANSPARENT: 1,
+    OPAQUE: 2,
+    DT_LEFT: 0x00000000,
+    DT_WORDBREAK: 0x00000010,
+    DT_NOPREFIX: 0x00000800,
+    DT_SINGLELINE: 0x00000020,
+    DT_CENTER: 0x00000001,
+    DT_VCENTER: 0x00000004,
+    DT_END_ELLIPSIS: 0x00008000,
+    FW_NORMAL: 400,
+    FW_BOLD: 700,
+    CLEARTYPE_QUALITY: 5,
+    ANTIALIASED_QUALITY: 4,
+    DEFAULT_CHARSET: 1,
+    OUT_DEFAULT_PRECIS: 0,
+    CLIP_DEFAULT_PRECIS: 0,
+    BI_RGB: 0,
+    DIB_RGB_COLORS: 0,
+    SRCCOPY: 0x00CC0020,
+    WM_ENABLE: 0x000A,
+
+    // ---- 键盘 ----
+    VK_LBUTTON: 0x01,
+    VK_CONTROL: 0x11,
+    VK_C: 0x43,
+    KEYEVENTF_KEYUP: 0x0002,
+    KEYEVENTF_SCANCODE: 0x0008,
+
+    // ---- 剪贴板 ----
+    CF_UNICODETEXT: 13,
+    GMEM_MOVEABLE: 0x0002,
+
+    // ---- 函数 ----
+    SetProcessDpiAwarenessContext: user32.func(
+      'intptr __stdcall SetProcessDpiAwarenessContext(intptr value)',
+    ),
+    GetCursorPos: user32.func('bool __stdcall GetCursorPos(_Out_ int32_t *point)'),
+    GetAsyncKeyState: user32.func('short __stdcall GetAsyncKeyState(int vKey)'),
+    GetForegroundWindow: user32.func('void* __stdcall GetForegroundWindow()'),
+    GetWindowThreadProcessId: user32.func(
+      'uint32 __stdcall GetWindowThreadProcessId(void *hWnd, _Out_ uint32 *processId)',
+    ),
+    GetClassNameW: user32.func('int __stdcall GetClassNameW(void *hWnd, _Out_ uint16_t *name, int maxCount)'),
+    IsWindowVisible: user32.func('bool __stdcall IsWindowVisible(void *hWnd)'),
+    SetForegroundWindow: user32.func('bool __stdcall SetForegroundWindow(void *hWnd)'),
+
+    // WNDCLASSEX 按值传：Win64 ABI 下大结构体本来就是「隐藏指针」传参，
+    // 与 Win32 的 `RegisterClassExW(WNDCLASSEX*)` ABI 完全一致。
+    RegisterClassExW: user32.func('uint16 __stdcall RegisterClassExW(QA_WNDCLASSEX windowClass)'),
+    CreateWindowExW: user32.func(
+      'void* __stdcall CreateWindowExW(uint32 exStyle, const uint16_t *className, const uint16_t *title,' +
+        ' uint32 style, int32_t x, int32_t y, int32_t width, int32_t height, void *parent, void *menu,' +
+        ' void *instance, void *param)',
+    ),
+    DestroyWindow: user32.func('bool __stdcall DestroyWindow(void *hWnd)'),
+    ShowWindow: user32.func('bool __stdcall ShowWindow(void *hWnd, int command)'),
+    SetWindowPos: user32.func(
+      'bool __stdcall SetWindowPos(void *hWnd, void *insertAfter, int32_t x, int32_t y, int32_t width,' +
+        ' int32_t height, uint32 flags)',
+    ),
+    SetWindowLongPtrW: user32.func(
+      'intptr __stdcall SetWindowLongPtrW(void *hWnd, int index, intptr value)',
+    ),
+    GetWindowLongPtrW: user32.func('intptr __stdcall GetWindowLongPtrW(void *hWnd, int index)'),
+    DefWindowProcW: user32.func('intptr __stdcall DefWindowProcW(void *hWnd, uint32 message, uintptr wParam, intptr lParam)'),
+    PostMessageW: user32.func('bool __stdcall PostMessageW(void *hWnd, uint32 message, uintptr wParam, intptr lParam)'),
+    PostQuitMessage: user32.func('void __stdcall PostQuitMessage(int exitCode)'),
+    GetMessageW: user32.func('bool __stdcall GetMessageW(QA_MSG *msg, void *hWnd, uint32 filterMin, uint32 filterMax)'),
+    PeekMessageW: user32.func(
+      'bool __stdcall PeekMessageW(QA_MSG *msg, void *hWnd, uint32 filterMin, uint32 filterMax, uint32 remove)',
+    ),
+    TranslateMessage: user32.func('bool __stdcall TranslateMessage(QA_MSG *msg)'),
+    DispatchMessageW: user32.func('intptr __stdcall DispatchMessageW(QA_MSG *msg)'),
+    InvalidateRect: user32.func('bool __stdcall InvalidateRect(void *hWnd, void *rect, bool erase)'),
+    UpdateWindow: user32.func('bool __stdcall UpdateWindow(void *hWnd)'),
+    GetClientRect: user32.func('bool __stdcall GetClientRect(void *hWnd, QA_RECT *rect)'),
+    GetDC: user32.func('void* __stdcall GetDC(void *hWnd)'),
+    ReleaseDC: user32.func('int __stdcall ReleaseDC(void *hWnd, void *hdc)'),
+    ValidateRect: user32.func('bool __stdcall ValidateRect(void *hWnd, QA_RECT *rect)'),
+    MonitorFromPoint: user32.func('void* __stdcall MonitorFromPoint(QA_POINT point, uint32 flags)'),
+    GetMonitorInfoW: user32.func('bool __stdcall GetMonitorInfoW(void *monitor, QA_MONITORINFO *info)'),
+    GetModuleHandleW: kernel32.func('void* __stdcall GetModuleHandleW(const uint16_t *name)'),
+    SetTimer: user32.func('uintptr __stdcall SetTimer(void *hWnd, uintptr id, uint32 ms, void *callback)'),
+    KillTimer: user32.func('bool __stdcall KillTimer(void *hWnd, uintptr id)'),
+
+    CreateCompatibleDC: gdi32.func('void* __stdcall CreateCompatibleDC(void *hdc)'),
+    DeleteDC: gdi32.func('bool __stdcall DeleteDC(void *hdc)'),
+    SelectObject: gdi32.func('void* __stdcall SelectObject(void *hdc, void *obj)'),
+    DeleteObject: gdi32.func('bool __stdcall DeleteObject(void *obj)'),
+    CreateSolidBrush: gdi32.func('void* __stdcall CreateSolidBrush(uint32 color)'),
+    CreatePen: gdi32.func('void* __stdcall CreatePen(int style, int width, uint32 color)'),
+    CreateFontW: gdi32.func(
+      'void* __stdcall CreateFontW(int32_t height, int32_t width, int32_t escapement, int32_t orientation,' +
+        ' int32_t weight, uint32 italic, uint32 underline, uint32 strikeOut, uint32 charSet,' +
+        ' uint32 outputPrecision, uint32 clipPrecision, uint32 quality, uint32 pitchAndFamily, const uint16_t *face)',
+    ),
+    SetBkMode: gdi32.func('int __stdcall SetBkMode(void *hdc, int mode)'),
+    SetTextColor: gdi32.func('uint32 __stdcall SetTextColor(void *hdc, uint32 color)'),
+    DrawTextW: user32.func(
+      'int __stdcall DrawTextW(void *hdc, const uint16_t *text, int count, QA_RECT *rect, uint32 format)',
+    ),
+    FillRect: user32.func('int __stdcall FillRect(void *hdc, QA_RECT *rect, void *brush)'),
+    Rectangle: gdi32.func('bool __stdcall Rectangle(void *hdc, int32_t left, int32_t top, int32_t right, int32_t bottom)'),
+    MoveToEx: gdi32.func('bool __stdcall MoveToEx(void *hdc, int32_t x, int32_t y, void *point)'),
+    LineTo: gdi32.func('bool __stdcall LineTo(void *hdc, int32_t x, int32_t y)'),
+    CreateRectRgn: gdi32.func('void* __stdcall CreateRectRgn(int32_t left, int32_t top, int32_t right, int32_t bottom)'),
+    CreateRoundRectRgn: gdi32.func(
+      'void* __stdcall CreateRoundRectRgn(int32_t left, int32_t top, int32_t right, int32_t bottom, int32_t width, int32_t height)',
+    ),
+    SetWindowRgn: user32.func('int __stdcall SetWindowRgn(void *hWnd, void *region, bool redraw)'),
+    GetDpiForWindow: user32.func('uint32 __stdcall GetDpiForWindow(void *hWnd)'),
+
+    GlobalAlloc: kernel32.func('void* __stdcall GlobalAlloc(uint32 flags, uintptr bytes)'),
+    GlobalLock: kernel32.func('void* __stdcall GlobalLock(void *handle)'),
+    GlobalUnlock: kernel32.func('bool __stdcall GlobalUnlock(void *handle)'),
+    GlobalFree: kernel32.func('void* __stdcall GlobalFree(void *handle)'),
+    GlobalSize: kernel32.func('uintptr __stdcall GlobalSize(void *handle)'),
+
+    OpenClipboard: user32.func('bool __stdcall OpenClipboard(void *owner)'),
+    CloseClipboard: user32.func('bool __stdcall CloseClipboard()'),
+    EmptyClipboard: user32.func('bool __stdcall EmptyClipboard()'),
+    GetClipboardData: user32.func('void* __stdcall GetClipboardData(uint32 format)'),
+    SetClipboardData: user32.func('void* __stdcall SetClipboardData(uint32 format, void *data)'),
+    GetClipboardSequenceNumber: user32.func('uint32 __stdcall GetClipboardSequenceNumber()'),
+
+    keybd_event: user32.func('void __stdcall keybd_event(uint8 virtualKey, uint8 scanCode, uint32 flags, uintptr extraInfo)'),
+    MapVirtualKeyW: user32.func('uint32 __stdcall MapVirtualKeyW(uint32 code, uint32 mapType)'),
+  }
+
+  return api
+}
+
+/** 宽字符串缓冲区（Win32 的 W 版 API 要的是 UTF-16 指针，不是 JS 字符串）。 */
+export function wideString(text) {
+  return Buffer.from(`${text}\0`, 'utf16le')
+}
+
+/** 声明 PER_MONITOR_AWARE_V2。必须在创建任何窗口之前调用。 */
+export function declareDpiAwareness(api) {
+  try {
+    api.SetProcessDpiAwarenessContext(BigInt(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2))
+  } catch {
+    /* 老系统上会失败，坐标会落在系统 DPI 虚拟化里 */
+  }
+}
+
+/** 读窗口类名（判断是不是终端等特殊宿主时用）。 */
+export function readWindowClassName(api, hwnd) {
+  try {
+    const buffer = Buffer.alloc(512)
+    const length = api.GetClassNameW(hwnd, buffer, 256)
+    if (length <= 0) return ''
+    return buffer.toString('utf16le', 0, length * 2)
+  } catch {
+    return ''
+  }
+}

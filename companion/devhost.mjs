@@ -1,0 +1,114 @@
+/**
+ * 独立测试台：不装进 DSH 也能把伴生进程跑起来。
+ *
+ * 起一个假宿主（TCP + 令牌），把伴生进程拉起来，然后：
+ *  - 打印宿主收到的消息；
+ *  - 收到 ask 就回一段假的流式答案。
+ *
+ * 用法：
+ *   node companion/devhost.mjs            # 正常跑，手动划词测试
+ *   node companion/devhost.mjs --fake     # 不划词，3 秒后自动发一句测试
+ */
+
+import net from 'node:net'
+import { spawn } from 'node:child_process'
+import { randomBytes } from 'node:crypto'
+import { fileURLToPath } from 'node:url'
+import path from 'node:path'
+
+const here = path.dirname(fileURLToPath(import.meta.url))
+const companionEntry = path.join(here, 'main.mjs')
+const fake = process.argv.includes('--fake')
+
+const token = randomBytes(32).toString('hex')
+const server = net.createServer((socket) => {
+  socket.setNoDelay(true)
+  let buffer = ''
+  socket.on('data', (chunk) => {
+    buffer += chunk.toString('utf8')
+    let index
+    while ((index = buffer.indexOf('\n')) >= 0) {
+      const line = buffer.slice(0, index)
+      buffer = buffer.slice(index + 1)
+      if (line.trim() === '') continue
+      let message
+      try {
+        message = JSON.parse(line)
+      } catch {
+        continue
+      }
+      console.log('host <-', message)
+      if (message.type === 'hello') {
+        socket.write(`${JSON.stringify({ type: 'ready' })}\n`)
+      }
+      if (message.type === 'ask') {
+        void reply(socket, message)
+      }
+    }
+  })
+  socket.on('error', () => {})
+})
+
+server.listen(0, '127.0.0.1', () => {
+  const port = server.address().port
+  console.log(`fake host listening on 127.0.0.1:${port}`)
+  const child = spawn(process.execPath, [companionEntry], {
+    env: {
+      ...process.env,
+      DSH_QA_SOCKET: `127.0.0.1:${port}`,
+      DSH_QA_TOKEN: token,
+      DSH_QA_HOST_ENTRY: process.env.DSH_QA_HOST_ENTRY ?? '',
+    },
+    stdio: ['ignore', 'pipe', 'pipe'],
+    windowsHide: true,
+  })
+  child.stdout.on('data', (chunk) => process.stdout.write(`companion | ${chunk}`))
+  child.stderr.on('data', (chunk) => process.stderr.write(`companion ! ${chunk}`))
+  child.on('exit', (code) => {
+    console.log('companion exited', code)
+    process.exit(code ?? 0)
+  })
+  // 到点自己退：测试脚本不负责杀进程，避免误伤宿主。
+  const lifetime = Number(process.env.DSH_QA_LIFETIME_MS ?? 0)
+  if (lifetime > 0) {
+    setTimeout(() => {
+      console.log('lifetime reached, shutting down')
+      try {
+        child.kill()
+      } catch {
+        /* ignore */
+      }
+      setTimeout(() => process.exit(0), 300)
+    }, lifetime)
+  }
+  if (fake) {
+    setTimeout(() => {
+      console.log('fake: asking')
+    }, 3000)
+  }
+})
+
+async function reply(socket, message) {
+  const requestId = message.requestId
+  socket.write(`${JSON.stringify({ type: 'answer-start', requestId, sessionId: 'session-fake' })}\n`)
+  const answer = [
+    '## 这是测试回答\n',
+    '\n',
+    '**角动量守恒**是指一个封闭系统总角动量保持不变。\n',
+    '\n',
+    '- 适用条件：有外力矩为零\n',
+    '- 常见公式：`L = I · ω`\n',
+    '\n',
+    '```\n',
+    'L = r × p\n',
+    '```\n',
+    '\n',
+    '1. 第一步：求系统总角动量\n',
+    '2. 第二步：比较初末状态\n',
+  ].join('')
+  for (const piece of answer.match(/.{1,12}/gs) ?? []) {
+    socket.write(`${JSON.stringify({ type: 'delta', requestId, text: piece })}\n`)
+    await new Promise((resolve) => setTimeout(resolve, 20))
+  }
+  socket.write(`${JSON.stringify({ type: 'done', requestId, sessionId: 'session-fake' })}\n`)
+}

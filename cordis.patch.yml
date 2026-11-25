@@ -1,0 +1,5 @@
+# dsh-quick-ask 的 bundle patch：把插件插进 profile 的层栈。
+- insert:
+    - id: dsh-quick-ask
+      name: 'dsh-quick-ask'
+      config: {}

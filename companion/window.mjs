@@ -101,7 +101,9 @@ export function createWindowKit(api) {
     registerClass(className)
 
     const hwnd = api.CreateWindowExW(
-      api.WS_EX_TOOLWINDOW | api.WS_EX_TOPMOST | api.WS_EX_NOACTIVATE,
+      options.activatable === true
+        ? api.WS_EX_TOOLWINDOW | api.WS_EX_TOPMOST
+        : api.WS_EX_TOOLWINDOW | api.WS_EX_TOPMOST | api.WS_EX_NOACTIVATE,
       wideString(className),
       null,
       api.WS_POPUP,

@@ -239,6 +239,7 @@ export function createApi() {
     SelectObject: gdi32.func('void* __stdcall SelectObject(void *hdc, void *obj)'),
     DeleteObject: gdi32.func('bool __stdcall DeleteObject(void *obj)'),
     CreateSolidBrush: gdi32.func('void* __stdcall CreateSolidBrush(uint32 color)'),
+    GetStockObject: gdi32.func('void* __stdcall GetStockObject(int index)'),
     CreatePen: gdi32.func('void* __stdcall CreatePen(int style, int width, uint32 color)'),
     CreateFontW: gdi32.func(
       'void* __stdcall CreateFontW(int32_t height, int32_t width, int32_t escapement, int32_t orientation,' +
@@ -252,6 +253,11 @@ export function createApi() {
     ),
     FillRect: user32.func('int __stdcall FillRect(void *hdc, QA_RECT *rect, void *brush)'),
     Rectangle: gdi32.func('bool __stdcall Rectangle(void *hdc, int32_t left, int32_t top, int32_t right, int32_t bottom)'),
+    SaveDC: gdi32.func('int __stdcall SaveDC(void *hdc)'),
+    RestoreDC: gdi32.func('int __stdcall RestoreDC(void *hdc, int savedDc)'),
+    IntersectClipRect: gdi32.func(
+      'int __stdcall IntersectClipRect(void *hdc, int32_t left, int32_t top, int32_t right, int32_t bottom)',
+    ),
     MoveToEx: gdi32.func('bool __stdcall MoveToEx(void *hdc, int32_t x, int32_t y, void *point)'),
     LineTo: gdi32.func('bool __stdcall LineTo(void *hdc, int32_t x, int32_t y)'),
     CreateRectRgn: gdi32.func('void* __stdcall CreateRectRgn(int32_t left, int32_t top, int32_t right, int32_t bottom)'),
@@ -292,6 +298,20 @@ export function declareDpiAwareness(api) {
     api.SetProcessDpiAwarenessContext(BigInt(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2))
   } catch {
     /* 老系统上会失败，坐标会落在系统 DPI 虚拟化里 */
+  }
+}
+
+/** 读某个物理点所在显示器的工作区（用来把窗口夹在屏幕内）。 */
+export function readWorkArea(api, x, y) {
+  try {
+    const monitor = api.MonitorFromPoint({ x, y }, 2 /* MONITOR_DEFAULTTONEAREST */)
+    if (monitor === null || monitor === undefined) return undefined
+    const info = { cbSize: 0, rcMonitor: { left: 0, top: 0, right: 0, bottom: 0 }, rcWork: { left: 0, top: 0, right: 0, bottom: 0 }, dwFlags: 0 }
+    info.cbSize = api.koffi.sizeof('QA_MONITORINFO')
+    if (api.GetMonitorInfoW(monitor, info) === false) return undefined
+    return info.rcWork
+  } catch {
+    return undefined
   }
 }
 

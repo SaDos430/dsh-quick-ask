@@ -1,0 +1,6 @@
+{
+  "meta": {
+    "title": "Quick Ask",
+    "description": "Select text in any Windows app and a small toolbar with a single \"Send to agent\" action appears next to it. Clicking it opens a floating window that hands the selection to a DSH agent and streams the answer into the window, with copy, enlarge and follow-up controls. Each selection opens its own session, which stays in the \"Ungrouped\" list of the sidebar."
+  }
+}

@@ -260,17 +260,20 @@ export function apply(ctx, config = {}) {
       const entry = sessions.get(sessionId)
       sessions.delete(sessionId)
       const keep = entry?.keep === true
+      if (keep) {
+        // 保留的会话**不能** dispose：一旦从活动注册表摘掉，
+        // 未分组列表就再也列不出它（列表走的是活动会话）。留在内存里，
+        // 它就和你自己新建的会话一样挂在侧栏，随时可以点开继续。
+        log(`session ${sessionId} kept: left alive and on disk`)
+        return
+      }
       if (entry !== undefined) {
         try {
           await entry.handle.dispose()
-          log(`session ${sessionId} disposed (keep=${keep})`)
+          log(`session ${sessionId} disposed`)
         } catch (error) {
           warn(`dispose failed for ${sessionId}`, error)
         }
-      }
-      if (keep) {
-        log(`session ${sessionId} kept: left on disk`)
-        return
       }
       const dir = findSessionDir(sessionId)
       if (dir === undefined) {

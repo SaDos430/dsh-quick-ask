@@ -61,6 +61,57 @@ const TERMINAL_CLASSES = new Set([
 /** 一次读选的等待上限（毫秒）。UIA 打到卡住的应用上会挂住。 */
 const READ_TIMEOUT_MS = 1200
 
+/** 读剪贴板里的文本（独立函数：面板的粘贴也用它）。 */
+export function readClipboardText(api) {
+  try {
+    if (api.OpenClipboard(null) === false) return undefined
+    try {
+      const handle = api.GetClipboardData(api.CF_UNICODETEXT)
+      if (handle === null || handle === undefined) return undefined
+      const locked = api.GlobalLock(handle)
+      if (locked === null || locked === undefined) return undefined
+      try {
+        const size = Math.max(0, Number(api.GlobalSize(handle)) - 2)
+        if (size === 0) return ''
+        // GlobalLock 返回的是原生指针，必须 koffi.decode，不能当 Buffer 用。
+        const bytes = api.koffi.decode(locked, 'uint8_t', size + 2)
+        return Buffer.from(bytes).toString('utf16le', 0, size)
+      } finally {
+        api.GlobalUnlock(handle)
+      }
+    } finally {
+      api.CloseClipboard()
+    }
+  } catch {
+    return undefined
+  }
+}
+
+/** 往剪贴板写文本（还原用户剪贴板时用）。 */
+export function writeClipboardText(api, text) {
+  try {
+    if (api.OpenClipboard(null) === false) return
+    try {
+      api.EmptyClipboard()
+      const payload = wideString(text)
+      const handle = api.GlobalAlloc(api.GMEM_MOVEABLE, payload.length)
+      if (handle === null || handle === undefined) return
+      const locked = api.GlobalLock(handle)
+      if (locked === null || locked === undefined) return
+      try {
+        api.koffi.encode(locked, 'uint8_t', payload, payload.length)
+      } finally {
+        api.GlobalUnlock(handle)
+      }
+      api.SetClipboardData(api.CF_UNICODETEXT, handle)
+    } finally {
+      api.CloseClipboard()
+    }
+  } catch {
+    /* ignore */
+  }
+}
+
 export function createSelectionReader(api) {
   let child = null
   let pending = null
@@ -156,54 +207,10 @@ export function createSelectionReader(api) {
   }
 
   /** 读剪贴板里的文本（不注入按键）。 */
-  function readClipboardText() {
-    try {
-      if (api.OpenClipboard(null) === false) return undefined
-      try {
-        const handle = api.GetClipboardData(api.CF_UNICODETEXT)
-        if (handle === null || handle === undefined) return undefined
-        const locked = api.GlobalLock(handle)
-        if (locked === null || locked === undefined) return undefined
-        try {
-          const size = Math.max(0, Number(api.GlobalSize(handle)) - 2)
-          const buffer = Buffer.alloc(size + 2)
-          Buffer.from(buffer.buffer).write(locked, 0, 'utf16le')
-          return buffer.toString('utf16le', 0, size)
-        } finally {
-          api.GlobalUnlock(handle)
-        }
-      } finally {
-        api.CloseClipboard()
-      }
-    } catch {
-      return undefined
-    }
-  }
+  const readClipboard = () => readClipboardText(api)
 
   /** 往剪贴板写文本（用于还原用户原来的剪贴板）。 */
-  function writeClipboardText(text) {
-    try {
-      if (api.OpenClipboard(null) === false) return
-      try {
-        api.EmptyClipboard()
-        const payload = wideString(text)
-        const handle = api.GlobalAlloc(api.GMEM_MOVEABLE, payload.length)
-        if (handle === null || handle === undefined) return
-        const locked = api.GlobalLock(handle)
-        if (locked === null || locked === undefined) return
-        try {
-          Buffer.from(locked.buffer ?? locked, locked.byteOffset ?? 0, payload.length).set(payload)
-        } finally {
-          api.GlobalUnlock(handle)
-        }
-        api.SetClipboardData(api.CF_UNICODETEXT, handle)
-      } finally {
-        api.CloseClipboard()
-      }
-    } catch {
-      /* ignore */
-    }
-  }
+  const writeClipboard = (text) => writeClipboardText(api, text)
 
   /** 注入 Ctrl+C。带扫描码，否则 Chromium/WebView2 一类不认合成按键。 */
   function sendCopyShortcut() {
@@ -221,7 +228,7 @@ export function createSelectionReader(api) {
     const className = readClassName(api, foreground)
     if (TERMINAL_CLASSES.has(className)) return undefined
 
-    const previous = readClipboardText()
+    const previous = readClipboard()
     const sequenceBefore = Number(api.GetClipboardSequenceNumber())
     sendCopyShortcut()
 
@@ -230,16 +237,12 @@ export function createSelectionReader(api) {
       await sleep(40)
       const sequence = Number(api.GetClipboardSequenceNumber())
       if (sequence === sequenceBefore) continue
-      const text = readClipboardText()
+      const text = readClipboard()
       if (typeof text === 'string' && text.trim() !== '') {
-        // 用户自己写的东西优先保留，别把别人的剪贴板冲掉。
-        if (previous !== undefined && readClipboardText() === previous) {
-          // 剪贴板没被我们改成功（可能被别的程序抢了），也不还原。
-        }
         return { text }
       }
     }
-    if (previous !== undefined) writeClipboardText(previous)
+    if (previous !== undefined) writeClipboard(previous)
     return undefined
   }
 

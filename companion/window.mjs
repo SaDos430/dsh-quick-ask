@@ -176,6 +176,7 @@ export function createWindowKit(api) {
       trackingLeave: false,
       onWheel: options.onWheel,
       onKey: options.onKey,
+      onChar: options.onChar,
       handle(message, wParam, lParam) {
         switch (message) {
           case api.WM_PAINT: {
@@ -284,6 +285,12 @@ export function createWindowKit(api) {
           }
           case api.WM_KEYDOWN: {
             state.onKey?.(Number(wParam))
+            return 0
+          }
+          case api.WM_CHAR: {
+            // WM_CHAR 才是「字符」：WM_KEYDOWN 只给虚拟键码，
+            // 中文、标点、大小写都得靠它（输入法合成出来的也是走这里）。
+            state.onChar?.(Number(wParam))
             return 0
           }
           case api.WM_CLOSE:

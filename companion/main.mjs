@@ -13,7 +13,7 @@ import net from 'node:net'
 import { createApi, declareDpiAwareness, readWorkArea } from './win32.mjs'
 import { createWindowKit, runLoop } from './window.mjs'
 import { createGestureDetector } from './gesture.mjs'
-import { createSelectionReader } from './selection.mjs'
+import { createSelectionReader, readClipboardText } from './selection.mjs'
 import { createFontCache, drawPanel, drawToolbar, layoutPanel, layoutToolbar, panelHitTest, panelIsClickable, setGdiplus } from './paint.mjs'
 import { createGdiplus } from './gdiplus.mjs'
 import { sleep } from './util.mjs'
@@ -399,6 +399,10 @@ const answerWindow = kit.create({
       } catch {
         /* ignore */
       }
+      log(
+        `input focused; foreground=${currentForeground()} panel=${String(answerWindow.hwnd)} ` +
+          `match=${currentForeground() === String(answerWindow.hwnd)}`,
+      )
       answerWindow.repaint()
       return
     }
@@ -414,21 +418,52 @@ const answerWindow = kit.create({
     void answerHeight
     answerWindow.repaint()
   },
-  onKey(key) {
+  onChar(char) {
     if (!panel.inputFocused) return
-    if (key === 0x08) {
+    if (char === 0x08) {
+      // 退格
       panel.input = panel.input.slice(0, -1)
-    } else if (key === 0x0d) {
-      submitFollowup()
+    } else if (char === 0x0d) {
+      // 回车统一在 WM_KEYDOWN 里处理，这里忽略，避免提交两次。
       return
-    } else if (key === 0x1b) {
+    } else if (char === 0x1b) {
       panel.inputFocused = false
-    } else if (key >= 0x20 && key !== 0x7f) {
-      panel.input += String.fromCharCode(key)
+    } else if (char === 0x16) {
+      // Ctrl+V
+      pasteIntoInput()
+      return
+    } else if (char >= 0x20 && char !== 0x7f) {
+      panel.input = (panel.input + String.fromCharCode(char)).slice(0, 500)
+    } else {
+      return
     }
     answerWindow.repaint()
   },
+  onKey(key) {
+    if (!panel.inputFocused) return
+    // 回车走 KEYDOWN：部分发送方式（含 SendKeys 的 {ENTER}）不产生 WM_CHAR 0x0D。
+    if (key === 0x0d) {
+      submitFollowup()
+      return
+    }
+    // Ctrl+V 在部分输入法/键盘布局下也不产生 WM_CHAR。
+    if (key === 0x56 && (Number(api.GetAsyncKeyState(0x11)) & 0x8000) !== 0) {
+      pasteIntoInput()
+    }
+  },
 })
+
+/** 把剪贴板文本插进追问框。 */
+function pasteIntoInput() {
+  const text = readClipboardText(api)
+  if (typeof text !== 'string' || text === '') {
+    answerWindow.repaint()
+    return
+  }
+  // 单行输入：换行折叠成空格
+  panel.input = (panel.input + text.replace(/[\r\n]+/g, ' ')).slice(0, 500)
+  answerWindow.repaint()
+}
 
 function panelScale() {
   try {
@@ -488,23 +523,36 @@ function toggleExpand() {
 
 function copyAnswer() {
   try {
-    if (api.OpenClipboard(null) === false) return
+    if (api.OpenClipboard(null) === false) {
+      panel.status = '复制失败：剪贴板被占用'
+      answerWindow.repaint()
+      return
+    }
     try {
       api.EmptyClipboard()
       const payload = Buffer.from(`${panel.answer}\0`, 'utf16le')
       const handle = api.GlobalAlloc(api.GMEM_MOVEABLE, payload.length)
+      if (handle === null || handle === undefined) throw new Error('GlobalAlloc failed')
       const locked = api.GlobalLock(handle)
-      if (locked !== null && locked !== undefined) {
-        Buffer.from(locked.buffer ?? locked, locked.byteOffset ?? 0, payload.length).set(payload)
+      if (locked === null || locked === undefined) throw new Error('GlobalLock failed')
+      try {
+        // 必须用 koffi.encode 写原生内存：GlobalLock 返回的是指针，
+        // 不是 Buffer，`Buffer.from(pointer)` 会直接抛错（之前复制失败就是这个）。
+        api.koffi.encode(locked, 'uint8_t', payload, payload.length)
+      } finally {
         api.GlobalUnlock(handle)
       }
-      api.SetClipboardData(api.CF_UNICODETEXT, handle)
+      if (api.SetClipboardData(api.CF_UNICODETEXT, handle) === null) {
+        api.GlobalFree(handle)
+        throw new Error('SetClipboardData failed')
+      }
     } finally {
       api.CloseClipboard()
     }
     panel.status = '已复制'
     answerWindow.repaint()
-  } catch {
+  } catch (error) {
+    log(`copy failed: ${error instanceof Error ? error.message : String(error)}`)
     panel.status = '复制失败'
     answerWindow.repaint()
   }

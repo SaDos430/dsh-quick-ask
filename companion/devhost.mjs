@@ -91,8 +91,9 @@ server.listen(0, '127.0.0.1', () => {
 async function reply(socket, message) {
   const requestId = message.requestId
   socket.write(`${JSON.stringify({ type: 'answer-start', requestId, sessionId: 'session-fake' })}\n`)
+  const question = typeof message.question === 'string' ? message.question.trim() : ''
   const answer = [
-    '## 这是测试回答\n',
+    question === '' ? '## 这是测试回答\n' : `## 这是测试回答（针对追问：${question}）\n`,
     '\n',
     '**角动量守恒**是指一个封闭系统总角动量保持不变。\n',
     '\n',

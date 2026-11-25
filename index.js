@@ -175,13 +175,14 @@ export function apply(ctx, config = {}) {
       for (const turn of turns.values()) turn.dispose()
       turns.clear()
       // 面板还开着就卸载（关插件 / 重启 DSH）时一并清掉会话文件，
-      // 否则"查询完立刻删掉"就漏了这一种情况。
+      // 否则"查询完立刻删掉"就漏了这一种情况。标记了「保留」的不删。
       for (const [sessionId, entry] of sessions) {
         try {
           void entry.handle.dispose()
         } catch {
           /* ignore */
         }
+        if (entry.keep === true) continue
         const dir = findSessionDir(sessionId)
         if (dir !== undefined) {
           try {
@@ -213,7 +214,18 @@ export function apply(ctx, config = {}) {
         return
       }
       if (message?.type === 'release') {
-        await releaseSession(typeof message.sessionId === 'string' ? message.sessionId : '')
+        const sessionId = typeof message.sessionId === 'string' ? message.sessionId : ''
+        if (typeof message.keep === 'boolean') {
+          const entry = sessions.get(sessionId)
+          if (entry !== undefined) entry.keep = message.keep
+        }
+        await releaseSession(sessionId)
+        return
+      }
+      if (message?.type === 'keep') {
+        const entry = sessions.get(typeof message.sessionId === 'string' ? message.sessionId : '')
+        if (entry !== undefined) entry.keep = message.keep === true
+        log(`keep flag for ${message.sessionId} = ${message.keep === true}`)
         return
       }
       if (message?.type !== 'ask') return
@@ -247,13 +259,18 @@ export function apply(ctx, config = {}) {
       if (sessionId === '') return
       const entry = sessions.get(sessionId)
       sessions.delete(sessionId)
+      const keep = entry?.keep === true
       if (entry !== undefined) {
         try {
           await entry.handle.dispose()
-          log(`session ${sessionId} disposed`)
+          log(`session ${sessionId} disposed (keep=${keep})`)
         } catch (error) {
           warn(`dispose failed for ${sessionId}`, error)
         }
+      }
+      if (keep) {
+        log(`session ${sessionId} kept: left on disk`)
+        return
       }
       const dir = findSessionDir(sessionId)
       if (dir === undefined) {

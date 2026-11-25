@@ -33,6 +33,7 @@ export const THEME = {
   scrollTrack: rgb(0x14, 0x14, 0x14),
   scrollThumb: rgb(0x5c, 0x5c, 0x5c),
   link: rgb(0x6a, 0xb0, 0xff),
+  keepBorder: rgb(0x8f, 0xc8, 0x7a),
   error: rgb(0xff, 0x6b, 0x6b),
 }
 
@@ -297,9 +298,11 @@ export function panelGeometry(scale, width, height) {
 
   const buttons = []
   let x = width - pad
+  // 从右往左排：关闭 / 放大 / 保留 / 复制
   const order = [
     { id: 'close', label: '关闭' },
     { id: 'expand', label: '放大' },
+    { id: 'keep', label: '保留' },
     { id: 'copy', label: '复制' },
   ]
   for (const button of order) {
@@ -319,7 +322,8 @@ export function panelGeometry(scale, width, height) {
     input: {
       left: pad,
       top: rowTop,
-      right: width - pad - Math.round(150 * scale),
+      // 输入框右边界要让开全部按钮（按钮数量变了这里自动跟着变）。
+      right: width - pad - buttonWidth * order.length - Math.round(6 * scale),
       bottom: rowBottom,
     },
     buttons,
@@ -711,26 +715,29 @@ export function drawPanel(api, hdc, { width, height, scale, fonts, state }) {
   // 底部按钮：黑底、白字、浅灰圆角描边；悬停时底色变浅、描边与文字提亮
   for (const button of geometry.buttons) {
     const hovered = state.hover === button.id
+    // 「保留」是个开关：已保留时用高亮态显示，标题也换成「已保留」。
+    const active = button.id === 'keep' && state.keep === true
+    const label = active && hovered ? '保留中' : active ? '已保留' : button.label
     roundRect(
       api,
       hdc,
       button.rect,
       Math.round(6 * scale),
-      hovered ? THEME.hoverBg : THEME.bg,
-      hovered ? THEME.hoverBorder : THEME.borderDim,
+      hovered || active ? THEME.hoverBg : THEME.bg,
+      hovered || active ? THEME.keepBorder : THEME.borderDim,
     )
     drawText(
       api,
       hdc,
-      fonts.get(Math.round(12 * scale), api.FW_NORMAL, FONT_UI),
-      button.label,
+      fonts.get(Math.round(11 * scale), active ? api.FW_BOLD : api.FW_NORMAL, FONT_UI),
+      label,
       {
         left: button.rect.left,
         top: button.rect.top,
         right: button.rect.right - 1,
         bottom: button.rect.bottom - 1,
       },
-      hovered ? THEME.hoverText : THEME.muted,
+      hovered || active ? THEME.hoverText : THEME.muted,
       api.DT_CENTER | api.DT_VCENTER | api.DT_SINGLELINE | api.DT_NOPREFIX,
     )
   }

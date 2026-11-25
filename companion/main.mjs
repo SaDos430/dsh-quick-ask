@@ -155,6 +155,8 @@ const panel = {
   resize: null,
   /** 用户是否手动拖边调整过大小。 */
   userSized: false,
+  /** 这次查询是否要被保留（不随面板关闭而删除）。 */
+  keep: false,
 }
 
 let socket = null
@@ -603,6 +605,7 @@ const answerWindow = kit.create({
     panel.inputFocused = false
     if (id === 'copy') copyAnswer()
     else if (id === 'expand') toggleExpand()
+    else if (id === 'keep') toggleKeep()
     else if (id === 'close') closePanel()
   },
   onWheel(delta) {
@@ -710,16 +713,29 @@ function panelPosition(width, height) {
   return { x, y }
 }
 
+/** 切换「保留这次」：保留时关闭面板不删会话。 */
+function toggleKeep() {
+  panel.keep = !panel.keep
+  log(`keep = ${panel.keep}`)
+  if (panel.sessionId !== '') {
+    send({ type: 'keep', sessionId: panel.sessionId, keep: panel.keep })
+  }
+  panel.status = panel.keep ? '这次查询会被保留在侧栏' : ''
+  answerWindow.repaint()
+}
+
 function closePanel() {
   panel.visible = false
   panel.hover = null
   panel.inputFocused = false
-  // 通知宿主：这条会话用完了，立刻释放并从磁盘删掉，不留痕迹。
+  // 通知宿主：这条会话用完了。keep=true 时只释放不删文件。
   if (panel.sessionId !== '') {
-    send({ type: 'release', sessionId: panel.sessionId })
-    log(`released session ${panel.sessionId}`)
+    send({ type: 'release', sessionId: panel.sessionId, keep: panel.keep })
+    log(`released session ${panel.sessionId} (keep=${panel.keep})`)
   }
   panel.sessionId = ''
+  panel.keep = false
+  panel.status = ''
   answerWindow.hide()
 }
 
@@ -807,6 +823,9 @@ function onSendToAgent() {
     panel.sessionId = ''
   }
   panel.selection = text.length > 400 ? `${text.slice(0, 400)}…` : text
+  // 新的一次查询从「不保留」开始，状态也清空。
+  panel.keep = false
+  panel.status = ''
   panel.answer = ''
   panel.status = '正在思考…'
   panel.error = false

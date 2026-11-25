@@ -186,6 +186,7 @@ export function createWindowKit(api) {
       onMouseMove: options.onMouseMove,
       onMouseLeave: options.onMouseLeave,
       onResize: options.onResize,
+      onCaptureLost: options.onCaptureLost,
       /** 按当前客户区坐标决定光标（每次 WM_SETCURSOR 实时调用）。 */
       cursorFor: options.cursorFor,
       cursor: undefined,
@@ -261,6 +262,11 @@ export function createWindowKit(api) {
             } catch {
               break
             }
+          }
+          case api.WM_CAPTURECHANGED: {
+            // 抓取被别处抢走：拖动状态必须作废，否则会一直跟着鼠标动。
+            state.onCaptureLost?.()
+            return 0
           }
           case api.WM_LBUTTONDOWN: {
             // 按下也记一笔：有些情况下只有 down 没有 up，日志能区分这两种。
@@ -436,6 +442,25 @@ export function createWindowKit(api) {
       /** 设置悬停光标（传 undefined 恢复默认箭头）。 */
       setCursor(cursor) {
         state.cursor = cursor
+      },
+      /**
+       * 抓住鼠标。拖动缩放/滚动条时必须调用：
+       * 不抓取的话，光标一离开窗口就收不到 WM_MOUSEMOVE 和 WM_LBUTTONUP，
+       * 拖动会"冻"在原地。
+       */
+      capture() {
+        try {
+          api.SetCapture(hwnd)
+        } catch {
+          /* ignore */
+        }
+      },
+      releaseCapture() {
+        try {
+          if (String(api.GetCapture()) === String(hwnd)) api.ReleaseCapture()
+        } catch {
+          /* ignore */
+        }
       },
       setRegion(region) {
         api.SetWindowRgn(hwnd, region, true)

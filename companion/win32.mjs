@@ -285,6 +285,9 @@ export function createApi() {
     TrackMouseEvent: user32.func('bool __stdcall TrackMouseEvent(QA_TRACKMOUSEEVENT *event)'),
     LoadCursorW: user32.func('void* __stdcall LoadCursorW(void *instance, intptr name)'),
     SetCursor: user32.func('void* __stdcall SetCursor(void *cursor)'),
+    SetCapture: user32.func('void* __stdcall SetCapture(void *hWnd)'),
+    ReleaseCapture: user32.func('bool __stdcall ReleaseCapture()'),
+    GetCapture: user32.func('void* __stdcall GetCapture()'),
 
     CreateCompatibleDC: gdi32.func('void* __stdcall CreateCompatibleDC(void *hdc)'),
     CreateCompatibleBitmap: gdi32.func('void* __stdcall CreateCompatibleBitmap(void *hdc, int32_t width, int32_t height)'),

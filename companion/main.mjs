@@ -79,7 +79,8 @@ function resizeCursor(edge) {
 /** 判断某个客户区坐标落在哪条边/哪个角上（用于缩放）；不在边缘返回 null。 */
 function resizeEdgeAt(point) {
   const scale = panelScale()
-  const band = Math.max(4, Math.round(6 * scale))
+  // 抓取区给宽一点：8px 缩放下约 10px，贴着边就能抓到。
+  const band = Math.max(6, Math.round(8 * scale))
   const w = answerWindow.width
   const h = answerWindow.height
   const left = point.x <= band
@@ -529,6 +530,13 @@ const answerWindow = kit.create({
     if (id === 'header') return undefined
     return panelIsClickable(id) ? handCursor : undefined
   },
+  onCaptureLost() {
+    if (panel.resize !== null) {
+      log('resize cancelled (capture lost)')
+      panel.resize = null
+    }
+    panel.dragThumb = null
+  },
   onDown(point) {
     const edge = resizeEdgeAt(point)
     log(`panel down (${point.x},${point.y}) edge=${edge ?? 'none'} size=${answerWindow.width}x${answerWindow.height}`)
@@ -542,12 +550,15 @@ const answerWindow = kit.create({
         width: answerWindow.width,
         height: answerWindow.height,
       }
+      // 抓住鼠标：拖出窗口边界后仍然能收到移动和松手。
+      answerWindow.capture()
       return
     }
     const id = panelHitTest(panelScale(), answerWindow.width, answerWindow.height, point, panel.flow)
     if (id === 'scroll-thumb' && panel.flow?.thumb !== undefined) {
       // 记下按下点相对 thumb 顶部的偏移，拖动时 thumb 不会突然跳到光标下。
       panel.dragThumb = point.y - panel.flow.thumb.top
+      answerWindow.capture()
       return
     }
     if (id === 'scroll-track' && panel.flow?.track !== undefined) {
@@ -560,10 +571,12 @@ const answerWindow = kit.create({
   onClick(point) {
     if (panel.resize !== null) {
       panel.resize = null
+      answerWindow.releaseCapture()
       return
     }
     if (panel.dragThumb !== null) {
       panel.dragThumb = null
+      answerWindow.releaseCapture()
       return
     }
     const id = panelHitTest(panelScale(), answerWindow.width, answerWindow.height, point, panel.flow)
@@ -862,6 +875,7 @@ function releaseStuckDrag() {
   if (panel.dragThumb !== null) {
     panel.dragThumb = null
   }
+  answerWindow.releaseCapture()
 }
 
 let lastTick = Date.now()

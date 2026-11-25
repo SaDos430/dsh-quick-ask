@@ -25,9 +25,16 @@ export function decodeLParamPoint(lParam) {
   return { x, y }
 }
 
-/** 从 wParam 里取出有符号坐标（WM_MOUSEWHEEL 用）。 */
+/** 从 wParam 里取出**有符号**的滚轮增量（WM_MOUSEWHEEL 用；向上为正）。 */
 export function decodeWheelDelta(wParam) {
-  return ((Number(wParam) >> 16) & 0xffff)
+  // wParam 是 uintptr：可能是 BigInt；先截到低 32 位，避免 Number() 丢精度。
+  let low
+  if (typeof wParam === 'bigint') low = Number(wParam & 0xffffffffn)
+  else low = Number(wParam) >>> 0
+  const raw = (low >> 16) & 0xffff
+  // 高 16 位是有符号的：向下滚是 -120，按无符号读会变成 65416，
+  // 于是两个方向都被当成「向上」，再被最小滚动量夹住，看起来就是滚不动。
+  return raw > 0x7fff ? raw - 0x10000 : raw
 }
 
 export function createWindowKit(api) {
@@ -153,7 +160,13 @@ export function createWindowKit(api) {
       const s = ensureSurface(state.width, state.height)
       s.clear()
       state.onPaint({ hdc: s.hdc, width: state.width, height: state.height })
-      s.present(hwnd, x, y, state.radius ?? Math.round(state.height / 2))
+      // 标记：这次尺寸变化是我们自己造成的，不是用户拖边。
+      state.applying = true
+      try {
+        s.present(hwnd, x, y, state.radius ?? Math.round(state.height / 2))
+      } finally {
+        state.applying = false
+      }
     }
 
     const state = {
@@ -163,6 +176,8 @@ export function createWindowKit(api) {
       x: 0,
       y: 0,
       radius: options.radius,
+      minWidth: options.minWidth,
+      minHeight: options.minHeight,
       visible: false,
       onPaint: options.onPaint ?? (() => {}),
       onHitTest: options.onHitTest,
@@ -170,6 +185,7 @@ export function createWindowKit(api) {
       onDown: options.onDown,
       onMouseMove: options.onMouseMove,
       onMouseLeave: options.onMouseLeave,
+      onResize: options.onResize,
       /** 按当前客户区坐标决定光标（每次 WM_SETCURSOR 实时调用）。 */
       cursorFor: options.cursorFor,
       cursor: undefined,
@@ -218,6 +234,33 @@ export function createWindowKit(api) {
             state.y = (value >> 16) & 0xffff
             if (state.y > 0x7fff) state.y -= 0x10000
             return 0
+          }
+          case api.WM_SIZE: {
+            // 系统拖边缩放：记下新尺寸并立刻按新尺寸重绘，
+            // 否则下一次 UpdateLayeredWindow 会把窗口改回旧尺寸。
+            const value = Number(lParam)
+            const width = value & 0xffff
+            const height = (value >> 16) & 0xffff
+            if (width <= 0 || height <= 0) return 0
+            if (width === state.width && height === state.height) return 0
+            state.width = width
+            state.height = height
+            // 我们自己调 UpdateLayeredWindow 改尺寸时也会走到这里，用 applying 区分，
+            // 只有用户拖边才算「自定义大小」。
+            if (state.applying !== true) state.onResize?.(width, height)
+            if (layered && state.visible) render(state.x, state.y)
+            return 0
+          }
+          case api.WM_GETMINMAXINFO: {
+            if (state.minWidth === undefined || state.minHeight === undefined) break
+            try {
+              const info = api.koffi.decode(lParam, 'QA_MINMAXINFO')
+              info.ptMinTrackSize = { x: state.minWidth, y: state.minHeight }
+              api.koffi.encode(lParam, 'QA_MINMAXINFO', info)
+              return 0
+            } catch {
+              break
+            }
           }
           case api.WM_LBUTTONDOWN: {
             // 按下也记一笔：有些情况下只有 down 没有 up，日志能区分这两种。
@@ -312,6 +355,12 @@ export function createWindowKit(api) {
       },
       get height() {
         return state.height
+      },
+      get x() {
+        return state.x
+      },
+      get y() {
+        return state.y
       },
       show(x, y, width = state.width, height = state.height, radius = state.radius) {
         state.width = width

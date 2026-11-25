@@ -87,6 +87,13 @@ export function createApi() {
     time: 'uint32',
     pt: 'QA_POINT',
   })
+  koffi.struct('QA_MINMAXINFO', {
+    ptReserved: 'QA_POINT',
+    ptMaxSize: 'QA_POINT',
+    ptMaxPosition: 'QA_POINT',
+    ptMinTrackSize: 'QA_POINT',
+    ptMaxTrackSize: 'QA_POINT',
+  })
   // ---- 分层窗口（逐像素 alpha）用到的结构体 ----
   koffi.struct('QA_SIZE', { cx: 'int32', cy: 'int32' })
   koffi.struct('QA_TRACKMOUSEEVENT', {
@@ -153,6 +160,9 @@ export function createApi() {
     WM_DESTROY: 0x0002,
     WM_CLOSE: 0x0010,
     WM_MOVE: 0x0003,
+    WM_SIZE: 0x0005,
+    WM_GETMINMAXINFO: 0x0024,
+    WM_CAPTURECHANGED: 0x0215,
     WM_PAINT: 0x000F,
     WM_ERASEBKGND: 0x0014,
     WM_NCHITTEST: 0x0084,

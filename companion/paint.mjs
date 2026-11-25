@@ -30,6 +30,8 @@ export const THEME = {
   hoverBg: rgb(0x22, 0x22, 0x22),
   hoverBorder: rgb(0xb4, 0xb4, 0xb4),
   hoverText: rgb(0xff, 0xff, 0xff),
+  scrollTrack: rgb(0x14, 0x14, 0x14),
+  scrollThumb: rgb(0x5c, 0x5c, 0x5c),
   error: rgb(0xff, 0x6b, 0x6b),
 }
 
@@ -240,6 +242,14 @@ export function layoutPanel(scale) {
   }
 }
 
+/** 滚动条槽位宽度（物理像素按 scale 缩放）。 */
+export const SCROLLBAR_WIDTH = 8
+
+/** 滚动条 thumb 的宽度（槽位内缩 1px 后的宽度）。 */
+function thumbWidth(scale) {
+  return Math.max(2, Math.round((SCROLLBAR_WIDTH - 2) * scale))
+}
+
 /**
  * 面板里各可点区域的实际几何。
  *
@@ -291,14 +301,16 @@ function inside(rect, point) {
 }
 
 /**
- * 命中测试：返回 'closeX' | 'header' | 'copy' | 'expand' | 'close' | 'input' | null。
+ * 命中测试：返回 'closeX' | 'header' | 'copy' | 'expand' | 'close' | 'input' |
+ * 'scroll-thumb' | 'scroll-track' | null。
  *
  * @param {number} scale
  * @param {number} width
  * @param {number} height
  * @param {{x:number,y:number}} point 客户区坐标
+ * @param {{maxScroll:number, track?:any, thumb?:any}} [flow] 上一次绘制算出的滚动几何
  */
-export function panelHitTest(scale, width, height, point) {
+export function panelHitTest(scale, width, height, point, flow) {
   const geometry = panelGeometry(scale, width, height)
   if (inside(geometry.closeX, point)) return 'closeX'
   if (point.y < geometry.layout.header) return 'header'
@@ -306,12 +318,25 @@ export function panelHitTest(scale, width, height, point) {
     if (inside(button.rect, point)) return button.id
   }
   if (inside(geometry.input, point)) return 'input'
+  if (flow !== undefined && flow.maxScroll > 0 && flow.track !== undefined) {
+    if (inside(flow.track, point)) {
+      return flow.thumb !== undefined && inside(flow.thumb, point) ? 'scroll-thumb' : 'scroll-track'
+    }
+  }
   return null
 }
 
 /** 哪些区域算可点（用来决定是否换成手型光标）。 */
 export function panelIsClickable(id) {
-  return id === 'closeX' || id === 'copy' || id === 'expand' || id === 'close' || id === 'input'
+  return (
+    id === 'closeX' ||
+    id === 'copy' ||
+    id === 'expand' ||
+    id === 'close' ||
+    id === 'input' ||
+    id === 'scroll-thumb' ||
+    id === 'scroll-track'
+  )
 }
 
 /**
@@ -455,11 +480,22 @@ export function drawPanel(api, hdc, { width, height, scale, fonts, state }) {
     right: width - layout.pad,
     bottom: footerTop - layout.gap,
   }
+  // 右侧常留一条滚动条槽位，这样出现滚动条时正文不会重新折行。
+  const scrollW = Math.round(SCROLLBAR_WIDTH * scale)
+  const track = {
+    left: answerRect.right - scrollW,
+    top: answerRect.top,
+    right: answerRect.right,
+    bottom: answerRect.bottom,
+  }
+  const textRight = answerRect.right - scrollW - Math.round(4 * scale)
 
   const saved = api.SaveDC(hdc)
-  api.IntersectClipRect(hdc, answerRect.left, answerRect.top, answerRect.right, answerRect.bottom)
-  const flow = layoutAnswer(api, hdc, fonts, scale, state.answer ?? '', answerRect.right - answerRect.left)
-  const offset = Math.max(0, Math.min(state.scroll ?? 0, Math.max(0, flow.totalHeight - (answerRect.bottom - answerRect.top))))
+  api.IntersectClipRect(hdc, answerRect.left, answerRect.top, textRight, answerRect.bottom)
+  const flow = layoutAnswer(api, hdc, fonts, scale, state.answer ?? '', textRight - answerRect.left)
+  const viewHeight = Math.max(1, answerRect.bottom - answerRect.top)
+  const maxScroll = Math.max(0, flow.totalHeight - viewHeight)
+  const offset = Math.max(0, Math.min(state.scroll ?? 0, maxScroll))
   for (const line of flow.lines) {
     const y = answerRect.top + line.y - offset
     if (y + line.height < answerRect.top || y > answerRect.bottom) continue
@@ -467,7 +503,7 @@ export function drawPanel(api, hdc, { width, height, scale, fonts, state }) {
       const pen = api.CreatePen(0, 1, THEME.borderDim)
       const oldPen = api.SelectObject(hdc, pen)
       api.MoveToEx(hdc, answerRect.left, Math.round(y), null)
-      api.LineTo(hdc, answerRect.right, Math.round(y))
+      api.LineTo(hdc, textRight, Math.round(y))
       api.SelectObject(hdc, oldPen)
       api.DeleteObject(pen)
       continue
@@ -477,7 +513,7 @@ export function drawPanel(api, hdc, { width, height, scale, fonts, state }) {
       fill(api, hdc, {
         left: answerRect.left + line.indent,
         top: Math.round(y),
-        right: answerRect.right,
+        right: textRight,
         bottom: Math.round(y + line.height),
       }, THEME.codeBg)
     }
@@ -489,7 +525,7 @@ export function drawPanel(api, hdc, { width, height, scale, fonts, state }) {
       {
         left: answerRect.left + line.indent + (line.isCode === true ? Math.round(8 * scale) : 0),
         top: Math.round(y),
-        right: answerRect.right,
+        right: textRight,
         bottom: Math.round(y + line.height),
       },
       color,
@@ -497,6 +533,28 @@ export function drawPanel(api, hdc, { width, height, scale, fonts, state }) {
     )
   }
   api.RestoreDC(hdc, saved)
+
+  // 滚动条：只在内容溢出时出现；thumb 的几何写回 state.flow 供命中测试共用。
+  let thumb
+  if (maxScroll > 0) {
+    const trackHeight = track.bottom - track.top
+    const thumbHeight = Math.max(Math.round(24 * scale), Math.round((viewHeight / flow.totalHeight) * trackHeight))
+    const thumbTop = track.top + Math.round((offset / maxScroll) * (trackHeight - thumbHeight))
+    thumb = {
+      left: track.left + Math.round(1 * scale),
+      top: thumbTop,
+      right: track.right - Math.round(1 * scale),
+      bottom: thumbTop + thumbHeight,
+    }
+    fill(api, hdc, { left: track.left, top: track.top, right: track.right, bottom: track.bottom }, THEME.scrollTrack)
+    roundRect(api, hdc, thumb, Math.round(thumbWidth(scale) / 2), THEME.scrollThumb)
+  }
+  if (state.flow === undefined) state.flow = {}
+  state.flow.totalHeight = flow.totalHeight
+  state.flow.viewHeight = viewHeight
+  state.flow.maxScroll = maxScroll
+  state.flow.track = maxScroll > 0 ? track : undefined
+  state.flow.thumb = thumb
 
   if (state.status !== undefined && state.status !== '') {
     drawText(

@@ -56,6 +56,81 @@ try {
   handCursor = undefined
 }
 
+/** 缩放光标（按边/角）。 */
+const resizeCursors = {}
+function resizeCursor(edge) {
+  if (resizeCursors[edge] !== undefined) return resizeCursors[edge]
+  const id =
+    edge === 'left' || edge === 'right'
+      ? 32644 // IDC_SIZEWE
+      : edge === 'top' || edge === 'bottom'
+        ? 32645 // IDC_SIZENS
+        : edge === 'top-left' || edge === 'bottom-right'
+          ? 32642 // IDC_SIZENWSE
+          : 32643 // IDC_SIZENESW
+  try {
+    resizeCursors[edge] = api.LoadCursorW(null, id)
+  } catch {
+    resizeCursors[edge] = undefined
+  }
+  return resizeCursors[edge]
+}
+
+/** 判断某个客户区坐标落在哪条边/哪个角上（用于缩放）；不在边缘返回 null。 */
+function resizeEdgeAt(point) {
+  const scale = panelScale()
+  const band = Math.max(4, Math.round(6 * scale))
+  const w = answerWindow.width
+  const h = answerWindow.height
+  const left = point.x <= band
+  const right = point.x >= w - band
+  const top = point.y <= band
+  const bottom = point.y >= h - band
+  if (top && left) return 'top-left'
+  if (top && right) return 'top-right'
+  if (bottom && left) return 'bottom-left'
+  if (bottom && right) return 'bottom-right'
+  if (left) return 'left'
+  if (right) return 'right'
+  if (top) return 'top'
+  if (bottom) return 'bottom'
+  return null
+}
+
+/** 按当前鼠标位置套用一次缩放。 */
+function applyResize(point) {
+  const r = panel.resize
+  if (r === null) return
+  const scale = panelScale()
+  const minW = Math.round(380 * scale)
+  const minH = Math.round(240 * scale)
+  const dx = point.x - r.startX
+  const dy = point.y - r.startY
+
+  let x = r.originX
+  let y = r.originY
+  let width = r.width
+  let height = r.height
+
+  if (r.edge.includes('left')) {
+    width = Math.max(minW, r.width - dx)
+    x = r.originX + (r.width - width)
+  }
+  if (r.edge.includes('right')) width = Math.max(minW, r.width + dx)
+  if (r.edge.includes('top')) {
+    height = Math.max(minH, r.height - dy)
+    y = r.originY + (r.height - height)
+  }
+  if (r.edge.includes('bottom')) height = Math.max(minH, r.height + dy)
+
+  if (width === answerWindow.width && height === answerWindow.height && x === answerWindow.x && y === answerWindow.y) {
+    return
+  }
+  panel.userSized = true
+  log(`resize -> ${x},${y} ${width}x${height} (edge=${r.edge})`)
+  answerWindow.show(x, y, width, height, Math.round(10 * scale))
+}
+
 /** 回答窗口的状态。 */
 const panel = {
   visible: false,
@@ -71,6 +146,14 @@ const panel = {
   expanded: false,
   /** 当前悬停的可点区域 id（null = 不在任何可点区域上）。 */
   hover: null,
+  /** 上一次绘制算出的滚动几何（滚动条命中与拖动共用）。 */
+  flow: undefined,
+  /** 拖动滚动条时，按下点相对 thumb 顶部的偏移；null = 没在拖。 */
+  dragThumb: null,
+  /** 正在拖边缘缩放时的起始状态；null = 没在拖。 */
+  resize: null,
+  /** 用户是否手动拖边调整过大小。 */
+  userSized: false,
 }
 
 let socket = null
@@ -389,41 +472,106 @@ const answerWindow = kit.create({
   height: 340,
   // 分层窗口：圆角由逐像素 alpha 遮罩实现，边缘才有抗锯齿。
   layered: true,
+  minWidth: 380,
+  minHeight: 260,
   // 回答窗口要能接收键盘输入（追问框），所以不设 WS_EX_NOACTIVATE。
   activatable: true,
   onPaint({ hdc, width, height }) {
     drawPanel(api, hdc, { width, height, scale: panelScale(), fonts, state: panel })
   },
   onHitTest(point) {
-    // 头部当作标题栏，交给系统处理拖动（× 除外，它要能点）。
-    if (panelHitTest(panelScale(), answerWindow.width, answerWindow.height, point) === 'header') {
-      return api.HTCAPTION
-    }
-    return api.HTCLIENT
+    // 只在头部返回 HTCAPTION 交给系统拖动；边缘缩放由我们在客户区自己处理
+    // （没有 WS_THICKFRAME 的 WS_POPUP 上，DefWindowProc 的 SC_SIZE 会被忽略）。
+    const id = panelHitTest(panelScale(), answerWindow.width, answerWindow.height, point, panel.flow)
+    return id === 'header' ? api.HTCAPTION : api.HTCLIENT
   },
   onMouseMove(point) {
-    const id = panelHitTest(panelScale(), answerWindow.width, answerWindow.height, point)
+    // 正在拖边缘缩放：按位移改尺寸，左上方向同步移动原点。
+    if (panel.resize !== null) {
+      applyResize(point)
+      return
+    }
+    // 拖滚动条 thumb：按纵向位移换算滚动位置。
+    if (panel.dragThumb !== null) {
+      const flow = panel.flow
+      if (flow?.track !== undefined && flow.thumb !== undefined) {
+        const trackHeight = flow.track.bottom - flow.track.top
+        const thumbHeight = flow.thumb.bottom - flow.thumb.top
+        const span = Math.max(1, trackHeight - thumbHeight)
+        const targetTop = point.y - panel.dragThumb
+        const ratio = Math.max(0, Math.min(1, (targetTop - flow.track.top) / span))
+        panel.scroll = Math.round(ratio * flow.maxScroll)
+        answerWindow.repaint()
+      }
+      return
+    }
+    const id = panelHitTest(panelScale(), answerWindow.width, answerWindow.height, point, panel.flow)
     const hover = id ?? null
     if (hover === panel.hover) return
     panel.hover = hover
     answerWindow.repaint()
   },
   onMouseLeave() {
+    if (panel.dragThumb !== null || panel.resize !== null) return
     if (panel.hover === null) return
     panel.hover = null
     answerWindow.repaint()
   },
+  onResize(width, height) {
+    // 用户拖边改了大小：之后 showPanel 要保留这个尺寸，而不是弹回默认值。
+    panel.userSized = true
+    log(`panel resized to ${width}x${height}`)
+  },
   cursorFor(point) {
-    const id = panelHitTest(panelScale(), answerWindow.width, answerWindow.height, point)
+    const edge = resizeEdgeAt(point)
+    if (edge !== null) return resizeCursor(edge)
+    const id = panelHitTest(panelScale(), answerWindow.width, answerWindow.height, point, panel.flow)
+    if (id === 'header') return undefined
     return panelIsClickable(id) ? handCursor : undefined
   },
+  onDown(point) {
+    const edge = resizeEdgeAt(point)
+    log(`panel down (${point.x},${point.y}) edge=${edge ?? 'none'} size=${answerWindow.width}x${answerWindow.height}`)
+    if (edge !== null) {
+      panel.resize = {
+        edge,
+        startX: point.x,
+        startY: point.y,
+        originX: answerWindow.x,
+        originY: answerWindow.y,
+        width: answerWindow.width,
+        height: answerWindow.height,
+      }
+      return
+    }
+    const id = panelHitTest(panelScale(), answerWindow.width, answerWindow.height, point, panel.flow)
+    if (id === 'scroll-thumb' && panel.flow?.thumb !== undefined) {
+      // 记下按下点相对 thumb 顶部的偏移，拖动时 thumb 不会突然跳到光标下。
+      panel.dragThumb = point.y - panel.flow.thumb.top
+      return
+    }
+    if (id === 'scroll-track' && panel.flow?.track !== undefined) {
+      const page = Math.max(40, Math.round(panel.flow.viewHeight * 0.9))
+      const up = point.y < (panel.flow.thumb?.top ?? panel.flow.track.top)
+      panel.scroll = Math.max(0, Math.min(panel.flow.maxScroll, panel.scroll + (up ? -page : page)))
+      answerWindow.repaint()
+    }
+  },
   onClick(point) {
-    const id = panelHitTest(panelScale(), answerWindow.width, answerWindow.height, point)
+    if (panel.resize !== null) {
+      panel.resize = null
+      return
+    }
+    if (panel.dragThumb !== null) {
+      panel.dragThumb = null
+      return
+    }
+    const id = panelHitTest(panelScale(), answerWindow.width, answerWindow.height, point, panel.flow)
     if (id === 'closeX') {
       closePanel()
       return
     }
-    if (id === 'header') return
+    if (id === 'header' || id === 'scroll-thumb' || id === 'scroll-track') return
     if (id === 'input') {
       panel.inputFocused = true
       // 只有要打字时才抢焦点。
@@ -445,10 +593,12 @@ const answerWindow = kit.create({
     else if (id === 'close') closePanel()
   },
   onWheel(delta) {
-    const layout = layoutPanel(panelScale())
-    const answerHeight = answerWindow.height - layout.header - layout.selectionHeight - layout.gap * 2 - layout.footer
-    panel.scroll = Math.max(0, panel.scroll - Math.sign(delta) * 48)
-    void answerHeight
+    const flow = panel.flow
+    const maxScroll = flow?.maxScroll ?? 0
+    if (maxScroll <= 0) return
+    // delta > 0 = 向上滚（内容往下走）
+    const step = Math.round(56 * panelScale())
+    panel.scroll = Math.max(0, Math.min(maxScroll, panel.scroll - Math.sign(delta) * step))
     answerWindow.repaint()
   },
   onChar(char) {
@@ -509,9 +659,17 @@ function panelScale() {
 
 function showPanel() {
   const scale = panelScale()
-  const width = Math.round((panel.expanded ? 720 : 460) * scale)
-  const height = Math.round((panel.expanded ? 560 : 340) * scale)
-  const { x, y } = panelPosition(width, height)
+  // 用户拖边调过大小就尊重它的尺寸**和位置**：新回答不该把窗口挪回去。
+  const width = panel.userSized
+    ? answerWindow.width
+    : Math.round((panel.expanded ? 720 : 460) * scale)
+  const height = panel.userSized
+    ? answerWindow.height
+    : Math.round((panel.expanded ? 560 : 340) * scale)
+  const position = panel.userSized
+    ? { x: answerWindow.x, y: answerWindow.y }
+    : panelPosition(width, height)
+  const { x, y } = position
   answerWindow.show(x, y, width, height, Math.round(10 * scale))
   log(`panel shown at (${x},${y}) size ${width}x${height} hwnd=${String(answerWindow.hwnd)}`)
   // 新窗口刚出现时光标可能已经停在某个控件上，这里清一下等下一次 WM_MOUSEMOVE。

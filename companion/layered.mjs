@@ -186,8 +186,7 @@ export function createSurface(api, width, height) {
         koffi.free(sizePtr)
         koffi.free(srcPointPtr)
         koffi.free(blendPtr)
-      }
-    },
+      }    },
 
     dispose() {
       try {

@@ -231,6 +231,7 @@ export function createApi() {
     MonitorFromPoint: user32.func('void* __stdcall MonitorFromPoint(QA_POINT point, uint32 flags)'),
     GetMonitorInfoW: user32.func('bool __stdcall GetMonitorInfoW(void *monitor, QA_MONITORINFO *info)'),
     GetSystemMetrics: user32.func('int __stdcall GetSystemMetrics(int index)'),
+    GetKeyboardState: user32.func('bool __stdcall GetKeyboardState(_Out_ uint8_t *state)'),
     GetModuleHandleW: kernel32.func('void* __stdcall GetModuleHandleW(const uint16_t *name)'),
     SetTimer: user32.func('uintptr __stdcall SetTimer(void *hWnd, uintptr id, uint32 ms, void *callback)'),
     KillTimer: user32.func('bool __stdcall KillTimer(void *hWnd, uintptr id)'),
@@ -254,6 +255,9 @@ export function createApi() {
     ),
     FillRect: user32.func('int __stdcall FillRect(void *hdc, QA_RECT *rect, void *brush)'),
     Rectangle: gdi32.func('bool __stdcall Rectangle(void *hdc, int32_t left, int32_t top, int32_t right, int32_t bottom)'),
+    RoundRect: gdi32.func(
+      'bool __stdcall RoundRect(void *hdc, int32_t left, int32_t top, int32_t right, int32_t bottom, int32_t width, int32_t height)',
+    ),
     SaveDC: gdi32.func('int __stdcall SaveDC(void *hdc)'),
     RestoreDC: gdi32.func('int __stdcall RestoreDC(void *hdc, int savedDc)'),
     IntersectClipRect: gdi32.func(

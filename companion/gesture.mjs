@@ -16,8 +16,9 @@ const DOUBLE_CLICK_SLOP = 6
 /**
  * @param {object} api win32 绑定
  * @param {(event: {type: 'select', x: number, y: number}) => void} onSelect
+ * @param {(point: {x: number, y: number}) => void} [onDown] 鼠标左键按下的位置
  */
-export function createGestureDetector(api, onSelect) {
+export function createGestureDetector(api, onSelect, onDown) {
   let down = false
   let downX = 0
   let downY = 0
@@ -49,6 +50,7 @@ export function createGestureDetector(api, onSelect) {
       downX = x
       downY = y
       armed = true
+      onDown?.({ x, y })
       return
     }
 

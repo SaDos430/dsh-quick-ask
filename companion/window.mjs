@@ -242,6 +242,21 @@ export function createWindowKit(api) {
       setRegion(region) {
         api.SetWindowRgn(hwnd, region, true)
       },
+      /**
+       * 把窗口裁成圆角。不透明窗口靠窗口区域圆角，边缘会略硬（没有抗锯齿），
+       * 换来的是不需要 UpdateLayeredWindow 那一整套逐像素 alpha。
+       */
+      setRoundedRegion(radius) {
+        try {
+          const r = Math.max(1, Math.round(radius))
+          const region = api.CreateRoundRectRgn(0, 0, state.width + 1, state.height + 1, r * 2, r * 2)
+          if (region === null || region === undefined) return
+          // SetWindowRgn 成功后区域归系统所有，不能自己 DeleteObject。
+          if (api.SetWindowRgn(hwnd, region, true) === 0) api.DeleteObject(region)
+        } catch {
+          /* 圆角失败不影响可用性 */
+        }
+      },
       close() {
         instances.delete(String(hwnd))
         try {

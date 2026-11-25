@@ -31,6 +31,10 @@ let selection = null
 let toolbarHover = false
 let toolbarVisible = false
 let toolbarShownAt = 0
+/** 工具条的屏幕矩形，用来判断点击是不是落在外面。 */
+let toolbarRect = null
+/** 工具条出现时的前台窗口，切走就收起。 */
+let toolbarForeground = ''
 
 /** 回答窗口的状态。 */
 const panel = {
@@ -187,12 +191,16 @@ function showToolbar(text, rect, anchor) {
   selection = { text, rect: rect ?? anchor }
   const scale = toolbarScale()
   const layout = layoutToolbar(scale)
-  const width = Math.round(layout.button.right + layout.padding)
+  const width = layout.width
   const height = layout.height
   const position = toolbarPosition(rect, anchor, width, height, scale)
   toolbar.show(position.x, position.y, width, height)
+  // 圆角：用窗口区域把四角裁掉（不透明窗口也能有圆角，代价是边缘略硬）。
+  toolbar.setRoundedRegion(Math.round(height / 2))
+  toolbarRect = { x: position.x, y: position.y, width, height }
   toolbarVisible = true
   toolbarShownAt = Date.now()
+  toolbarForeground = currentForeground()
   log(`toolbar shown at (${position.x},${position.y}) size ${width}x${height} rect=${JSON.stringify(rect ?? null)} anchor=${JSON.stringify(anchor ?? null)}`)
 }
 
@@ -215,10 +223,69 @@ function toolbarPosition(rect, anchor, width, height, scale) {
   return { x: Math.round(x), y: Math.round(y) }
 }
 
-function hideToolbar() {
+function hideToolbar(reason = 'manual') {
   if (!toolbarVisible) return
   toolbarVisible = false
+  toolbarRect = null
   toolbar.hide()
+  log(`toolbar hidden (${reason})`)
+}
+
+/* ---- 收起工具条的三个信号：点别处 / 按键 / 前台切换 ---- */
+
+function currentForeground() {
+  try {
+    return String(api.GetForegroundWindow())
+  } catch {
+    return ''
+  }
+}
+
+/**
+ * 需要监视的键：只要有任何一个在工具条出现之后被按下，就收起工具条。
+ *
+ * 不用 `GetKeyboardState`：它只反映「本线程消息队列上次处理到的」状态，
+ * 后台进程没有输入队列，读出来基本永远是空的。`GetAsyncKeyState` 才是全局的。
+ */
+const WATCHED_KEYS = [
+  0x08, 0x09, 0x0d, 0x1b, 0x20, // Backspace Tab Enter Esc Space
+  0x21, 0x22, 0x23, 0x24, 0x25, 0x26, 0x27, 0x28, // PgUp PgDn End Home 方向键
+  0x2d, 0x2e, // Insert Delete
+  0x10, 0x11, 0x12, 0x5b, // Shift Ctrl Alt Win
+  ...Array.from({ length: 26 }, (_, i) => 0x41 + i), // A-Z
+  ...Array.from({ length: 10 }, (_, i) => 0x30 + i), // 0-9
+]
+
+/** 任一被监视的键处于按下（或自上次查询后被按过）状态。 */
+function anyWatchedKeyDown() {
+  for (const key of WATCHED_KEYS) {
+    const state = Number(api.GetAsyncKeyState(key))
+    if ((state & 0x8001) !== 0) return key
+  }
+  return -1
+}
+
+/** 每 tick 调用：工具条可见时检查是否该收起。 */
+function checkToolbarDismissal() {
+  if (!toolbarVisible) return
+  const foreground = currentForeground()
+  if (foreground !== '' && foreground !== toolbarForeground && foreground !== String(toolbar.hwnd)) {
+    hideToolbar('foreground-changed')
+    return
+  }
+  const key = anyWatchedKeyDown()
+  if (key >= 0) hideToolbar(`key:0x${key.toString(16)}`)
+}
+
+/** 鼠标按下时：落在工具条外面就收起（取消选中、点空白处都算）。 */
+function onPointerDown(point) {
+  if (!toolbarVisible || toolbarRect === null) return
+  const inside =
+    point.x >= toolbarRect.x &&
+    point.x <= toolbarRect.x + toolbarRect.width &&
+    point.y >= toolbarRect.y &&
+    point.y <= toolbarRect.y + toolbarRect.height
+  if (!inside) hideToolbar('click-outside')
 }
 /* ------------------------------------------------------------------ */
 /* 回答窗口                                                            */
@@ -323,6 +390,7 @@ function showPanel() {
   const height = Math.round((panel.expanded ? 560 : 340) * scale)
   const { x, y } = panelPosition(width, height)
   answerWindow.show(x, y, width, height)
+  answerWindow.setRoundedRegion(Math.round(10 * scale))
   // 故意**不**抢焦点：用户可能正在别处打字。只有点进追问框时才要焦点。
 }
 
@@ -358,6 +426,7 @@ function toggleExpand() {
     Math.round((panel.expanded ? 720 : 460) * scale),
     Math.round((panel.expanded ? 560 : 340) * scale),
   )
+  answerWindow.setRoundedRegion(Math.round(10 * scale))
 }
 
 function copyAnswer() {
@@ -439,9 +508,15 @@ function submitFollowup() {
   answerWindow.repaint()
 }
 
-const gesture = createGestureDetector(api, (point) => {
-  void onSelectionGesture(point)
-})
+const gesture = createGestureDetector(
+  api,
+  (point) => {
+    void onSelectionGesture(point)
+  },
+  (point) => {
+    onPointerDown(point)
+  },
+)
 
 /* ------------------------------------------------------------------ */
 /* 主循环                                                              */
@@ -477,7 +552,8 @@ let lastTick = Date.now()
 await runLoop(kit, async () => {
   const now = Date.now()
   if (!panel.visible) gesture.tick()
-  if (toolbarVisible && now - toolbarShownAt > TOOLBAR_TIMEOUT_MS) hideToolbar()
+  checkToolbarDismissal()
+  if (toolbarVisible && now - toolbarShownAt > TOOLBAR_TIMEOUT_MS) hideToolbar('timeout')
   lastTick = now
 }, 12)
 

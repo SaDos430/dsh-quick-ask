@@ -9,28 +9,22 @@ import { wideString } from './win32.mjs'
 import { renderMarkdown } from './markdown.mjs'
 
 /**
- * 深色主题配色。
+ * 配色：纯黑底、白字、浅灰边框（用户指定）。
  *
  * 这里写的是**直觉上的 RGB**，由 `rgb()` 转成 Win32 的 COLORREF
  * （COLORREF 是 0x00BBGGRR，直接写十六进制会红蓝颠倒——踩过一次）。
  */
 export const THEME = {
-  toolbarBg: rgb(0x21, 0x1f, 0x1d),
-  toolbarBorder: rgb(0x4a, 0x42, 0x3a),
-  toolbarText: rgb(0xf0, 0xec, 0xe8),
-  toolbarAccent: rgb(0xd7, 0x8f, 0x3a),
-  toolbarAccentHover: rgb(0xed, 0xa0, 0x55),
-  toolbarTextOnAccent: rgb(0x1a, 0x14, 0x10),
-  panelBg: rgb(0x21, 0x1f, 0x1d),
-  panelHeader: rgb(0x2b, 0x28, 0x25),
-  panelBorder: rgb(0x40, 0x3b, 0x37),
-  text: rgb(0xec, 0xea, 0xe7),
-  muted: rgb(0x9a, 0x94, 0x8e),
-  accent: rgb(0xd7, 0x8f, 0x3a),
-  selectionBg: rgb(0x33, 0x2e, 0x2a),
-  inputBg: rgb(0x30, 0x2b, 0x27),
-  codeBg: rgb(0x29, 0x26, 0x23),
-  error: rgb(0xe0, 0x60, 0x60),
+  bg: rgb(0x00, 0x00, 0x00),
+  bgHover: rgb(0x1a, 0x1a, 0x1a),
+  border: rgb(0xc8, 0xc8, 0xc8),
+  borderDim: rgb(0x5a, 0x5a, 0x5a),
+  text: rgb(0xff, 0xff, 0xff),
+  muted: rgb(0xa0, 0xa0, 0xa0),
+  selectionBg: rgb(0x1c, 0x1c, 0x1c),
+  inputBg: rgb(0x12, 0x12, 0x12),
+  codeBg: rgb(0x16, 0x16, 0x16),
+  error: rgb(0xff, 0x6b, 0x6b),
 }
 
 /** RGB 三元组 → Win32 COLORREF（0x00BBGGRR）。 */
@@ -105,6 +99,22 @@ function stroke(api, hdc, rect, color) {
   }
 }
 
+/** 圆角矩形：先填色再描边。 */
+function roundRect(api, hdc, rect, radius, fillColor, borderColor) {
+  const brush = fillColor === undefined ? api.GetStockObject(5) : api.CreateSolidBrush(fillColor)
+  const pen = api.CreatePen(0 /* PS_SOLID */, 1, borderColor ?? fillColor ?? 0)
+  const oldBrush = api.SelectObject(hdc, brush)
+  const oldPen = api.SelectObject(hdc, pen)
+  try {
+    api.RoundRect(hdc, rect.left, rect.top, rect.right, rect.bottom, radius * 2, radius * 2)
+  } finally {
+    api.SelectObject(hdc, oldBrush)
+    api.SelectObject(hdc, oldPen)
+    api.DeleteObject(pen)
+    if (fillColor !== undefined) api.DeleteObject(brush)
+  }
+}
+
 function drawText(api, hdc, font, text, rect, color, format = api.DT_LEFT) {
   api.SetBkMode(hdc, api.TRANSPARENT)
   api.SetTextColor(hdc, color)
@@ -136,40 +146,40 @@ function measureHeight(api, hdc, font, text, width, format) {
 /* 工具条                                                              */
 /* ------------------------------------------------------------------ */
 
-export const TOOLBAR_HEIGHT = 40
-export const TOOLBAR_PADDING = 6
+/** 工具条本身就是那颗「纯黑胶囊」：窗口大小 = 胶囊大小。 */
+export const TOOLBAR_HEIGHT = 36
+export const TOOLBAR_WIDTH = 124
 
 export function layoutToolbar(scale) {
   const height = Math.round(TOOLBAR_HEIGHT * scale)
-  const padding = Math.round(TOOLBAR_PADDING * scale)
-  const fontSize = Math.round(14 * scale)
+  const width = Math.round(TOOLBAR_WIDTH * scale)
   return {
+    width,
     height,
-    fontSize,
-    padding,
-    button: {
-      left: padding,
-      top: padding,
-      right: padding + Math.round(96 * scale),
-      bottom: height - padding,
-    },
+    radius: Math.round(height / 2),
+    fontSize: Math.round(14 * scale),
   }
 }
 
 export function drawToolbar(api, hdc, { width, height, scale, fonts, hovering }) {
-  fill(api, hdc, { left: 0, top: 0, right: width, bottom: height }, THEME.toolbarBg)
-  stroke(api, hdc, { left: 0, top: 0, right: width - 1, bottom: height - 1 }, THEME.toolbarBorder)
-
   const layout = layoutToolbar(scale)
-  const button = layout.button
-  fill(api, hdc, button, hovering ? THEME.toolbarAccentHover : THEME.toolbarAccent)
+  const inset = Math.round(1 * scale)
+  // 整窗就是一颗圆角胶囊：纯黑底、浅灰描边、白字。
+  roundRect(
+    api,
+    hdc,
+    { left: inset, top: inset, right: width - inset - 1, bottom: height - inset - 1 },
+    Math.max(2, Math.round((height - inset * 2) / 2)),
+    hovering ? THEME.bgHover : THEME.bg,
+    THEME.border,
+  )
   drawText(
     api,
     hdc,
     fonts.get(layout.fontSize, api.FW_BOLD, FONT_UI),
     '发给 Agent',
-    { left: button.left, top: button.top, right: button.right - 1, bottom: button.bottom - 1 },
-    THEME.toolbarTextOnAccent,
+    { left: 0, top: 1, right: width - 1, bottom: height - 1 },
+    THEME.text,
     api.DT_CENTER | api.DT_VCENTER | api.DT_SINGLELINE | api.DT_NOPREFIX,
   )
 }
@@ -261,11 +271,16 @@ export function drawPanel(api, hdc, { width, height, scale, fonts, state }) {
   const layout = layoutPanel(scale)
   const headerText = state.title ?? 'Quick Ask'
 
-  fill(api, hdc, { left: 0, top: 0, right: width, bottom: height }, THEME.panelBg)
-  stroke(api, hdc, { left: 0, top: 0, right: width - 1, bottom: height - 1 }, THEME.panelBorder)
+  fill(api, hdc, { left: 0, top: 0, right: width, bottom: height }, THEME.bg)
+  stroke(api, hdc, { left: 0, top: 0, right: width - 1, bottom: height - 1 }, THEME.border)
 
-  // 头部
-  fill(api, hdc, { left: 0, top: 0, right: width, bottom: layout.header }, THEME.panelHeader)
+  // 头部：黑色，与正文只隔一条浅灰细线
+  const pen = api.CreatePen(0, 1, THEME.borderDim)
+  const oldPen = api.SelectObject(hdc, pen)
+  api.MoveToEx(hdc, 0, layout.header, null)
+  api.LineTo(hdc, width, layout.header)
+  api.SelectObject(hdc, oldPen)
+  api.DeleteObject(pen)
   drawText(
     api,
     hdc,
@@ -293,7 +308,7 @@ export function drawPanel(api, hdc, { width, height, scale, fonts, state }) {
     right: width - layout.pad,
     bottom: selectionTop + Math.round(8 * scale) + layout.selectionHeight,
   }
-  fill(api, hdc, selectionRect, THEME.selectionBg)
+  roundRect(api, hdc, selectionRect, Math.round(6 * scale), THEME.selectionBg, THEME.borderDim)
   drawText(
     api,
     hdc,
@@ -327,7 +342,7 @@ export function drawPanel(api, hdc, { width, height, scale, fonts, state }) {
     const y = answerRect.top + line.y - offset
     if (y + line.height < answerRect.top || y > answerRect.bottom) continue
     if (line.kind === 'rule') {
-      const pen = api.CreatePen(0, 1, THEME.panelBorder)
+      const pen = api.CreatePen(0, 1, THEME.borderDim)
       const oldPen = api.SelectObject(hdc, pen)
       api.MoveToEx(hdc, answerRect.left, Math.round(y), null)
       api.LineTo(hdc, answerRect.right, Math.round(y))
@@ -380,7 +395,7 @@ export function drawPanel(api, hdc, { width, height, scale, fonts, state }) {
     right: width - layout.pad - Math.round(150 * scale),
     bottom: height - Math.round(8 * scale),
   }
-  fill(api, hdc, inputRect, THEME.inputBg)
+  roundRect(api, hdc, inputRect, Math.round(6 * scale), THEME.inputBg, THEME.borderDim)
   const placeholder = state.input ?? ''
   drawText(
     api,
@@ -397,14 +412,19 @@ export function drawPanel(api, hdc, { width, height, scale, fonts, state }) {
     api.DT_LEFT | api.DT_VCENTER | api.DT_SINGLELINE | api.DT_NOPREFIX,
   )
 
-  // 底部按钮
+  // 底部按钮：黑底、白字、浅灰圆角描边
   const buttons = ['复制', '放大', '关闭']
   const buttonWidth = Math.round(46 * scale)
   let x = width - layout.pad
   for (let i = buttons.length - 1; i >= 0; i--) {
     x -= buttonWidth
-    const rect = { left: x, top: footerTop + Math.round(8 * scale), right: x + buttonWidth, bottom: height - Math.round(8 * scale) }
-    fill(api, hdc, rect, THEME.panelHeader)
+    const rect = {
+      left: x,
+      top: footerTop + Math.round(8 * scale),
+      right: x + buttonWidth,
+      bottom: height - Math.round(8 * scale),
+    }
+    roundRect(api, hdc, rect, Math.round(6 * scale), THEME.bg, THEME.borderDim)
     drawText(
       api,
       hdc,

@@ -87,6 +87,27 @@ export function createApi() {
     time: 'uint32',
     pt: 'QA_POINT',
   })
+  // ---- 分层窗口（逐像素 alpha）用到的结构体 ----
+  koffi.struct('QA_SIZE', { cx: 'int32', cy: 'int32' })
+  koffi.struct('QA_BLENDFUNCTION', {
+    BlendOp: 'uint8',
+    BlendFlags: 'uint8',
+    SourceConstantAlpha: 'uint8',
+    AlphaFormat: 'uint8',
+  })
+  koffi.struct('QA_BITMAPINFOHEADER', {
+    biSize: 'uint32',
+    biWidth: 'int32',
+    biHeight: 'int32',
+    biPlanes: 'uint16',
+    biBitCount: 'uint16',
+    biCompression: 'uint32',
+    biSizeImage: 'uint32',
+    biXPelsPerMeter: 'int32',
+    biYPelsPerMeter: 'int32',
+    biClrUsed: 'uint32',
+    biClrImportant: 'uint32',
+  })
   koffi.struct('QA_WNDCLASSEX', {
     cbSize: 'uint32',
     style: 'uint32',
@@ -232,11 +253,21 @@ export function createApi() {
     GetMonitorInfoW: user32.func('bool __stdcall GetMonitorInfoW(void *monitor, QA_MONITORINFO *info)'),
     GetSystemMetrics: user32.func('int __stdcall GetSystemMetrics(int index)'),
     GetKeyboardState: user32.func('bool __stdcall GetKeyboardState(_Out_ uint8_t *state)'),
+    UpdateLayeredWindow: user32.func(
+      'bool __stdcall UpdateLayeredWindow(void *hWnd, void *dstDc, QA_POINT *dstPoint, QA_SIZE *size,' +
+        ' void *srcDc, QA_POINT *srcPoint, uint32 colorKey, QA_BLENDFUNCTION *blend, uint32 flags)',
+    ),
     GetModuleHandleW: kernel32.func('void* __stdcall GetModuleHandleW(const uint16_t *name)'),
     SetTimer: user32.func('uintptr __stdcall SetTimer(void *hWnd, uintptr id, uint32 ms, void *callback)'),
     KillTimer: user32.func('bool __stdcall KillTimer(void *hWnd, uintptr id)'),
 
     CreateCompatibleDC: gdi32.func('void* __stdcall CreateCompatibleDC(void *hdc)'),
+    CreateCompatibleBitmap: gdi32.func('void* __stdcall CreateCompatibleBitmap(void *hdc, int32_t width, int32_t height)'),
+    CreateDIBSection: gdi32.func(
+      'void* __stdcall CreateDIBSection(void *hdc, QA_BITMAPINFOHEADER *header, uint32 usage,' +
+        ' _Out_ void **bits, void *section, uint32 offset)',
+    ),
+    GdiFlush: gdi32.func('bool __stdcall GdiFlush()'),
     DeleteDC: gdi32.func('bool __stdcall DeleteDC(void *hdc)'),
     SelectObject: gdi32.func('void* __stdcall SelectObject(void *hdc, void *obj)'),
     DeleteObject: gdi32.func('bool __stdcall DeleteObject(void *obj)'),
@@ -295,6 +326,16 @@ export function createApi() {
 /** 宽字符串缓冲区（Win32 的 W 版 API 要的是 UTF-16 指针，不是 JS 字符串）。 */
 export function wideString(text) {
   return Buffer.from(`${text}\0`, 'utf16le')
+}
+
+/**
+ * 分配一块原生内存并写入结构体，返回指针。
+ * 调用方负责 `koffi.free(ptr)`。
+ */
+export function structPtr(koffi, type, value) {
+  const ptr = koffi.alloc(type, 1)
+  koffi.encode(ptr, type, value)
+  return ptr
 }
 
 /** 声明 PER_MONITOR_AWARE_V2。必须在创建任何窗口之前调用。返回是否成功。 */

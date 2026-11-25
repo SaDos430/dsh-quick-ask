@@ -12,6 +12,7 @@
 
 import { sleep } from './util.mjs'
 import { wideString } from './win32.mjs'
+import { createSurface } from './layered.mjs'
 
 const GWLP_USERDATA = -21
 
@@ -98,12 +99,14 @@ export function createWindowKit(api) {
    */
   function create(options) {
     const className = options.className
+    const layered = options.layered === true
     registerClass(className)
 
     const hwnd = api.CreateWindowExW(
-      options.activatable === true
+      (options.activatable === true
         ? api.WS_EX_TOOLWINDOW | api.WS_EX_TOPMOST
-        : api.WS_EX_TOOLWINDOW | api.WS_EX_TOPMOST | api.WS_EX_NOACTIVATE,
+        : api.WS_EX_TOOLWINDOW | api.WS_EX_TOPMOST | api.WS_EX_NOACTIVATE) |
+        (layered ? api.WS_EX_LAYERED : 0),
       wideString(className),
       null,
       api.WS_POPUP,
@@ -120,10 +123,33 @@ export function createWindowKit(api) {
       throw new Error(`CreateWindowExW failed for ${className}`)
     }
 
+    /** 分层窗口的 ARGB 绘制表面（按尺寸复用）。 */
+    let surface = null
+    let surfaceKey = ''
+    const ensureSurface = (width, height) => {
+      const key = `${width}x${height}`
+      if (surface !== null && surfaceKey === key) return surface
+      surface?.dispose()
+      surface = createSurface(api, width, height)
+      surfaceKey = key
+      return surface
+    }
+
+    /** 渲染一帧并推到屏幕上（分层窗口的唯一绘制入口）。 */
+    const render = (x, y) => {
+      const s = ensureSurface(state.width, state.height)
+      s.clear()
+      state.onPaint({ hdc: s.hdc, width: state.width, height: state.height })
+      s.present(hwnd, x, y, state.radius ?? Math.round(state.height / 2))
+    }
+
     const state = {
       hwnd,
       width: options.width,
       height: options.height,
+      x: 0,
+      y: 0,
+      radius: options.radius,
       visible: false,
       onPaint: options.onPaint ?? (() => {}),
       onHitTest: options.onHitTest,
@@ -134,6 +160,11 @@ export function createWindowKit(api) {
       handle(message, wParam, lParam) {
         switch (message) {
           case api.WM_PAINT: {
+            // 分层窗口不用系统的 WM_PAINT 绘制：内容全部由 render() 推到屏幕。
+            if (layered) {
+              api.ValidateRect(hwnd, null)
+              return 0
+            }
             const hdc = api.GetDC(hwnd)
             try {
               state.onPaint({ hdc, width: state.width, height: state.height })
@@ -191,31 +222,46 @@ export function createWindowKit(api) {
       get height() {
         return state.height
       },
-      show(x, y, width = state.width, height = state.height) {
+      show(x, y, width = state.width, height = state.height, radius = state.radius) {
         state.width = width
         state.height = height
+        state.radius = radius
+        state.x = Math.round(x)
+        state.y = Math.round(y)
         state.visible = true
-        api.SetWindowPos(
-          hwnd,
-          BigInt(api.HWND_TOPMOST),
-          Math.round(x),
-          Math.round(y),
-          Math.round(width),
-          Math.round(height),
-          api.SWP_SHOWWINDOW | api.SWP_NOACTIVATE,
-        )
-        api.InvalidateRect(hwnd, null, true)
+        if (layered) {
+          // 分层窗口由 UpdateLayeredWindow 同时负责尺寸与位置。
+          render(state.x, state.y)
+          api.ShowWindow(hwnd, api.SW_SHOWNOACTIVATE)
+        } else {
+          api.SetWindowPos(
+            hwnd,
+            BigInt(api.HWND_TOPMOST),
+            state.x,
+            state.y,
+            Math.round(width),
+            Math.round(height),
+            api.SWP_SHOWWINDOW | api.SWP_NOACTIVATE,
+          )
+          api.InvalidateRect(hwnd, null, true)
+        }
       },
       hide() {
         state.visible = false
         api.ShowWindow(hwnd, api.SW_HIDE)
       },
       move(x, y) {
+        state.x = Math.round(x)
+        state.y = Math.round(y)
+        if (layered) {
+          render(state.x, state.y)
+          return
+        }
         api.SetWindowPos(
           hwnd,
           BigInt(api.HWND_TOPMOST),
-          Math.round(x),
-          Math.round(y),
+          state.x,
+          state.y,
           0,
           0,
           api.SWP_NOSIZE | api.SWP_NOACTIVATE | api.SWP_SHOWWINDOW,
@@ -224,6 +270,10 @@ export function createWindowKit(api) {
       resize(width, height) {
         state.width = width
         state.height = height
+        if (layered) {
+          render(state.x, state.y)
+          return
+        }
         api.SetWindowPos(
           hwnd,
           BigInt(api.HWND_TOPMOST),
@@ -236,17 +286,22 @@ export function createWindowKit(api) {
         api.InvalidateRect(hwnd, null, true)
       },
       repaint() {
+        if (layered) {
+          if (state.visible) render(state.x, state.y)
+          return
+        }
         api.InvalidateRect(hwnd, null, true)
         api.UpdateWindow(hwnd)
       },
       setRegion(region) {
         api.SetWindowRgn(hwnd, region, true)
       },
-      /**
-       * 把窗口裁成圆角。不透明窗口靠窗口区域圆角，边缘会略硬（没有抗锯齿），
-       * 换来的是不需要 UpdateLayeredWindow 那一整套逐像素 alpha。
-       */
+      /** 兼容旧调用：分层窗口不需要窗口区域，圆角由 alpha 遮罩实现。 */
       setRoundedRegion(radius) {
+        if (layered) {
+          state.radius = radius
+          return
+        }
         try {
           const r = Math.max(1, Math.round(radius))
           const region = api.CreateRoundRectRgn(0, 0, state.width + 1, state.height + 1, r * 2, r * 2)
@@ -259,6 +314,8 @@ export function createWindowKit(api) {
       },
       close() {
         instances.delete(String(hwnd))
+        surface?.dispose()
+        surface = null
         try {
           api.DestroyWindow(hwnd)
         } catch {

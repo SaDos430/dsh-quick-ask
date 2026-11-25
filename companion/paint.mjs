@@ -55,7 +55,9 @@ export function createFontCache(api) {
         api.DEFAULT_CHARSET,
         api.OUT_DEFAULT_PRECIS,
         api.CLIP_DEFAULT_PRECIS,
-        api.CLEARTYPE_QUALITY,
+        // 分层窗口是逐像素 alpha：ClearType 的次像素渲染会在文字边缘留下彩色描边，
+        // 这里必须用灰度抗锯齿。
+        api.ANTIALIASED_QUALITY,
         0,
         wideString(family),
       )
@@ -99,8 +101,21 @@ function stroke(api, hdc, rect, color) {
   }
 }
 
-/** 圆角矩形：先填色再描边。 */
+/** GDI+ 实例（由宿主注入；没注入时退回 GDI 的硬边绘制）。 */
+let gdiplus = null
+
+/** 注入 GDI+，用于抗锯齿圆角。 */
+export function setGdiplus(instance) {
+  gdiplus = instance
+}
+
+/** 圆角矩形：优先走 GDI+（抗锯齿），没有就退回 GDI 的 RoundRect（硬边）。 */
 function roundRect(api, hdc, rect, radius, fillColor, borderColor) {
+  if (gdiplus !== null) {
+    if (fillColor !== undefined) gdiplus.fillRoundRect(hdc, rect, radius, fillColor)
+    if (borderColor !== undefined) gdiplus.strokeRoundRect(hdc, rect, radius, borderColor, 1)
+    return
+  }
   const brush = fillColor === undefined ? api.GetStockObject(5) : api.CreateSolidBrush(fillColor)
   const pen = api.CreatePen(0 /* PS_SOLID */, 1, borderColor ?? fillColor ?? 0)
   const oldBrush = api.SelectObject(hdc, brush)
@@ -163,15 +178,16 @@ export function layoutToolbar(scale) {
 
 export function drawToolbar(api, hdc, { width, height, scale, fonts, hovering }) {
   const layout = layoutToolbar(scale)
-  const inset = Math.round(1 * scale)
-  // 整窗就是一颗圆角胶囊：纯黑底、浅灰描边、白字。
+  const inset = Math.max(1, Math.round(scale))
+  // 先用边框色铺满整窗：窗口的 alpha 遮罩会把四角圆掉，露出来的这一圈就是描边。
+  fill(api, hdc, { left: 0, top: 0, right: width, bottom: height }, THEME.border)
+  // 再内缩 1px 铺底色，得到干净的 1px 浅灰边。
   roundRect(
     api,
     hdc,
-    { left: inset, top: inset, right: width - inset - 1, bottom: height - inset - 1 },
-    Math.max(2, Math.round((height - inset * 2) / 2)),
+    { left: inset, top: inset, right: width - inset, bottom: height - inset },
+    Math.max(1, Math.round((height - inset * 2) / 2)),
     hovering ? THEME.bgHover : THEME.bg,
-    THEME.border,
   )
   drawText(
     api,
@@ -270,15 +286,24 @@ export function layoutAnswer(api, hdc, fonts, scale, text, areaWidth) {
 export function drawPanel(api, hdc, { width, height, scale, fonts, state }) {
   const layout = layoutPanel(scale)
   const headerText = state.title ?? 'Quick Ask'
+  const inset = Math.max(1, Math.round(scale))
+  const radius = Math.round(10 * scale)
 
-  fill(api, hdc, { left: 0, top: 0, right: width, bottom: height }, THEME.bg)
-  stroke(api, hdc, { left: 0, top: 0, right: width - 1, bottom: height - 1 }, THEME.border)
+  // 先铺边框色，再内缩 1px 铺底色：露出来的一圈就是干净的浅灰描边。
+  fill(api, hdc, { left: 0, top: 0, right: width, bottom: height }, THEME.border)
+  roundRect(
+    api,
+    hdc,
+    { left: inset, top: inset, right: width - inset, bottom: height - inset },
+    Math.max(1, radius - inset),
+    THEME.bg,
+  )
 
   // 头部：黑色，与正文只隔一条浅灰细线
   const pen = api.CreatePen(0, 1, THEME.borderDim)
   const oldPen = api.SelectObject(hdc, pen)
-  api.MoveToEx(hdc, 0, layout.header, null)
-  api.LineTo(hdc, width, layout.header)
+  api.MoveToEx(hdc, inset, layout.header, null)
+  api.LineTo(hdc, width - inset, layout.header)
   api.SelectObject(hdc, oldPen)
   api.DeleteObject(pen)
   drawText(

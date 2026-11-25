@@ -52,28 +52,44 @@ DSH 桌面端的宿主本身就跑在 `DeepSeek Harness.exe --expose-internals`�
   这时注入 Ctrl+C 读剪贴板。代价是动全局剪贴板，所以读完要还原，并且**绝不碰终端
   窗口**（终端里 Ctrl+C 是中断信号）。
 
-### 4. 窗口不透明，不用 layered window
+### 4. 窗口用分层窗口 + 逐像素 alpha
 
-`UpdateLayeredWindow` + 逐像素 alpha 的代价是：透明像素**收不到鼠标消息**，必须自己
-实现 `WM_NCHITTEST` 判定每一块可点区域。这正是「按钮点不到」类问题的来源。
-这里改成不透明的 `WS_POPUP` + `WS_EX_TOOLWINDOW | WS_EX_TOPMOST`，
-工具条额外加 `WS_EX_NOACTIVATE`（划词时不抢当前应用的焦点），
-回答面板不加（追问框需要键盘焦点，且点击输入框时才抢）。
+早期版本用 `SetWindowRgn(CreateRoundRectRgn)` 裁圆角——那是**按像素硬裁**，没有抗锯齿，
+圆角边缘是一圈台阶。改成常规做法：
 
-### 4.1 koffi 的两个坑（都踩过）
+- 窗口加 `WS_EX_LAYERED`；
+- 建一张 **top-down 的 32bpp ARGB DIB**（`CreateDIBSection`，`biHeight` 取负值），
+  选进内存 DC，所有绘制都画在这张图上；
+- 每帧先在 JS 里生成「圆角矩形覆盖率遮罩」（角上 4×4 超采样），
+  把覆盖率写进 alpha 通道，再 `UpdateLayeredWindow(ULW_ALPHA)` 推上屏幕。
 
-1. **结构体出参不会自动回写**。`GetMonitorInfoW(monitor, jsObject)` 返回 true，
-   但 JS 对象里永远是零。必须 `koffi.alloc` + `koffi.encode` 写入 → 调用 →
-   `koffi.decode` 读回（或直接传 `Buffer` 再 decode）。
-   症状：工作区读成 `{0,0,0,0}`，工具条被"夹"到屏幕左上角。
-2. **宽字符串要传 Buffer**。`const uint16_t*` 形参不接受 JS 字符串，
-   要用 `Buffer.from(s + '\0', 'utf16le')`。
+三个必须记住的点：
+
+1. **GDI/GDI+ 会把 alpha 写成 0**。实测：`FillRect` + `DrawText` 之后，整张图 alpha 全变 0。
+   所以顺序只能是「先画 RGB → 再整块补 alpha → 再推屏」，不能反过来。
+2. **`koffi.decode` 出来的是副本，不是视图**。写回必须 `koffi.encode`，
+   想靠改返回值影响原生内存是行不通的。
+3. **文字要用灰度抗锯齿**（`ANTIALIASED_QUALITY`）。ClearType 的次像素渲染会在
+   逐像素 alpha 的表面上留下彩色描边。
+
+### 4.1 圆角形状用 GDI+
+
+GDI 的 `RoundRect` 也是硬边。轮廓以内的形状（工具条那圈描边、选区预览框、输入框、按钮）
+交给 **GDI+**（`GdipFillPath` / `GdipDrawPath`，`SmoothingModeAntiAlias`），才有抗锯齿。
+GDI+ 用的是 `0xAARRGGBB`，Win32 `COLORREF` 是 `0x00BBGGRR`，两者别混用。
+
+描边不用「画一个矩形边框」，而是**先用边框色铺满、再内缩 1px 铺底色**：
+露出来的那一圈正好是干净的 1px 描边，也不会被 alpha 遮罩切掉一半。
 
 ### 4.2 工具条落点
 
 UIA 的选区矩形在部分应用里缺失（记事本就只给 `text` + `pid`）。所以落点是
 「有矩形就贴矩形右下角，没有就用鼠标松开的位置」，并且夹在**该显示器的工作区**内
 （`GetMonitorInfoW.rcWork`，注意排除任务栏）。
+
+> koffi 相关坑：结构体出参（如 `GetMonitorInfoW` 的 `rcWork`）**不会**自动回写进
+> 传入的 JS 对象，必须 `koffi.alloc` + `koffi.encode` 写入 → 调用 → `koffi.decode` 读回；
+> 宽字符串形参（`const uint16_t*`）要传 `Buffer.from(s + '\0','utf16le')`，不能传 JS 字符串。
 
 ### 4.3 工具条如何收起
 

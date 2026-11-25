@@ -14,13 +14,22 @@ import { createApi, declareDpiAwareness, readWorkArea } from './win32.mjs'
 import { createWindowKit, runLoop } from './window.mjs'
 import { createGestureDetector } from './gesture.mjs'
 import { createSelectionReader } from './selection.mjs'
-import { createFontCache, drawPanel, drawToolbar, layoutPanel, layoutToolbar } from './paint.mjs'
+import { createFontCache, drawPanel, drawToolbar, layoutPanel, layoutToolbar, setGdiplus } from './paint.mjs'
+import { createGdiplus } from './gdiplus.mjs'
 import { sleep } from './util.mjs'
 
 const TOOLBAR_TIMEOUT_MS = 12_000
 
 const api = createApi()
 const dpiAware = declareDpiAwareness(api)
+/** GDI+ 只用来画抗锯齿圆角；失败也不影响可用性（会退回 GDI 硬边）。 */
+let gdiplus = null
+try {
+  gdiplus = createGdiplus(api)
+  setGdiplus(gdiplus)
+} catch (error) {
+  console.error(`[quick-ask] GDI+ unavailable, rounded corners will be aliased: ${error instanceof Error ? error.message : String(error)}`)
+}
 
 const kit = createWindowKit(api)
 const fonts = createFontCache(api)
@@ -161,6 +170,8 @@ const toolbar = kit.create({
   className: 'DshQuickAskToolbar',
   width: 120,
   height: 40,
+  // 分层窗口：圆角由逐像素 alpha 遮罩实现，边缘才有抗锯齿。
+  layered: true,
   onPaint({ hdc, width, height }) {
     drawToolbar(api, hdc, { width, height, scale: toolbarScale(), fonts, hovering: toolbarHover })
   },
@@ -194,13 +205,13 @@ function showToolbar(text, rect, anchor) {
   const width = layout.width
   const height = layout.height
   const position = toolbarPosition(rect, anchor, width, height, scale)
-  toolbar.show(position.x, position.y, width, height)
-  // 圆角：用窗口区域把四角裁掉（不透明窗口也能有圆角，代价是边缘略硬）。
-  toolbar.setRoundedRegion(Math.round(height / 2))
+  // 圆角半径直接交给窗口：分层窗口用它生成 alpha 遮罩。
+  toolbar.show(position.x, position.y, width, height, Math.round(height / 2))
   toolbarRect = { x: position.x, y: position.y, width, height }
   toolbarVisible = true
   toolbarShownAt = Date.now()
   toolbarForeground = currentForeground()
+  snapshotKeys()
   log(`toolbar shown at (${position.x},${position.y}) size ${width}x${height} rect=${JSON.stringify(rect ?? null)} anchor=${JSON.stringify(anchor ?? null)}`)
 }
 
@@ -242,27 +253,49 @@ function currentForeground() {
 }
 
 /**
- * 需要监视的键：只要有任何一个在工具条出现之后被按下，就收起工具条。
+ * 需要监视的键：只要有任何一个在工具条出现之后**新按下**，就收起工具条。
  *
  * 不用 `GetKeyboardState`：它只反映「本线程消息队列上次处理到的」状态，
  * 后台进程没有输入队列，读出来基本永远是空的。`GetAsyncKeyState` 才是全局的。
+ *
+ * 刻意**不监视修饰键**（Shift/Ctrl/Alt/Win）：划词时经常正按着 Ctrl/Shift
+ * （Shift 扩展选区、Ctrl 点选），而且这几个键的实际状态容易被别的进程干扰，
+ * 误报一次就等于工具条闪一下就没。
  */
 const WATCHED_KEYS = [
   0x08, 0x09, 0x0d, 0x1b, 0x20, // Backspace Tab Enter Esc Space
   0x21, 0x22, 0x23, 0x24, 0x25, 0x26, 0x27, 0x28, // PgUp PgDn End Home 方向键
   0x2d, 0x2e, // Insert Delete
-  0x10, 0x11, 0x12, 0x5b, // Shift Ctrl Alt Win
   ...Array.from({ length: 26 }, (_, i) => 0x41 + i), // A-Z
   ...Array.from({ length: 10 }, (_, i) => 0x30 + i), // 0-9
 ]
 
-/** 任一被监视的键处于按下（或自上次查询后被按过）状态。 */
-function anyWatchedKeyDown() {
+/** 上一次轮询时各键是否处于按下状态（只记被监视的键）。 */
+let lastKeyState = new Map()
+
+/** 记录当前全部被监视键的状态，作为基线（工具条出现时调用）。 */
+function snapshotKeys() {
+  lastKeyState = new Map()
   for (const key of WATCHED_KEYS) {
-    const state = Number(api.GetAsyncKeyState(key))
-    if ((state & 0x8001) !== 0) return key
+    lastKeyState.set(key, (Number(api.GetAsyncKeyState(key)) & 0x8000) !== 0)
   }
-  return -1
+}
+
+/**
+ * 与上一次快照比较，返回「这次新按下」的键；没有则 -1。
+ *
+ * 用最高位（当前是否按下）而不是最低位（自上次调用后是否按过）：后者是
+ * 「自本线程上次调用以来」的语义，在后台进程里会残留、造成误判。
+ */
+function pollNewKey() {
+  let hit = -1
+  for (const key of WATCHED_KEYS) {
+    const down = (Number(api.GetAsyncKeyState(key)) & 0x8000) !== 0
+    const was = lastKeyState.get(key) === true
+    if (down && !was && hit < 0) hit = key
+    lastKeyState.set(key, down)
+  }
+  return hit
 }
 
 /** 每 tick 调用：工具条可见时检查是否该收起。 */
@@ -273,7 +306,7 @@ function checkToolbarDismissal() {
     hideToolbar('foreground-changed')
     return
   }
-  const key = anyWatchedKeyDown()
+  const key = pollNewKey()
   if (key >= 0) hideToolbar(`key:0x${key.toString(16)}`)
 }
 
@@ -295,6 +328,8 @@ const answerWindow = kit.create({
   className: 'DshQuickAskPanel',
   width: 460,
   height: 340,
+  // 分层窗口：圆角由逐像素 alpha 遮罩实现，边缘才有抗锯齿。
+  layered: true,
   // 回答窗口要能接收键盘输入（追问框），所以不设 WS_EX_NOACTIVATE。
   activatable: true,
   onPaint({ hdc, width, height }) {
@@ -389,8 +424,7 @@ function showPanel() {
   const width = Math.round((panel.expanded ? 720 : 460) * scale)
   const height = Math.round((panel.expanded ? 560 : 340) * scale)
   const { x, y } = panelPosition(width, height)
-  answerWindow.show(x, y, width, height)
-  answerWindow.setRoundedRegion(Math.round(10 * scale))
+  answerWindow.show(x, y, width, height, Math.round(10 * scale))
   // 故意**不**抢焦点：用户可能正在别处打字。只有点进追问框时才要焦点。
 }
 
@@ -426,7 +460,6 @@ function toggleExpand() {
     Math.round((panel.expanded ? 720 : 460) * scale),
     Math.round((panel.expanded ? 560 : 340) * scale),
   )
-  answerWindow.setRoundedRegion(Math.round(10 * scale))
 }
 
 function copyAnswer() {

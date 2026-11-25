@@ -65,12 +65,18 @@ DSH 桌面端的宿主本身就跑在 `DeepSeek Harness.exe --expose-internals`�
 
 三个必须记住的点：
 
-1. **GDI/GDI+ 会把 alpha 写成 0**。实测：`FillRect` + `DrawText` 之后，整张图 alpha 全变 0。
-   所以顺序只能是「先画 RGB → 再整块补 alpha → 再推屏」，不能反过来。
-2. **`koffi.decode` 出来的是副本，不是视图**。写回必须 `koffi.encode`，
+1. **必须预乘 alpha**。`AC_SRC_ALPHA` 要求 RGB 已经是「乘过 alpha」的值。
+   只写 alpha、RGB 保持满值的话，抗锯齿边缘那圈半透明像素会被合成器当成已经乘过的
+   亮度，于是圆角外面多出一圈发白的硬边。所以写 alpha 时要同时
+   `rgb = rgb * a / 255`（`a=255` 可跳过，`a=0` 直接清零）。
+2. **GDI/GDI+ 会把 alpha 写成 0**。实测：`FillRect` + `DrawText` 之后，整张图 alpha 全变 0。
+   所以顺序只能是「先画 RGB → 再整块补 alpha（并预乘）→ 再推屏」，不能反过来。
+3. **`koffi.decode` 出来的是副本，不是视图**。写回必须 `koffi.encode`，
    想靠改返回值影响原生内存是行不通的。
-3. **文字要用灰度抗锯齿**（`ANTIALIASED_QUALITY`）。ClearType 的次像素渲染会在
-   逐像素 alpha 的表面上留下彩色描边。
+
+补充两点观感相关的：文字要用灰度抗锯齿（`ANTIALIASED_QUALITY`），
+ClearType 的次像素渲染会在逐像素 alpha 的表面上留下彩色描边；
+外框颜色别用 200 以上的灰——在黑底上会读成「白框」。
 
 ### 4.1 圆角形状用 GDI+
 

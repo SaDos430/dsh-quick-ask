@@ -145,8 +145,23 @@ export function createSurface(api, width, height) {
         mask = buildRoundMask(width, height, r)
         maskRadius = r
       }
-      for (let i = 0, p = 3, n = width * height; i < n; i++, p += 4) {
-        pixels[p] = mask[i]
+      // AC_SRC_ALPHA 要求**预乘 alpha**：RGB 必须先乘上 alpha。
+      // 不预乘的话，抗锯齿边缘那圈「半透明但颜色仍是满值」的像素会被合成器
+      // 当成已乘过的亮度，于是圆角外面多出一圈发白的硬边（白框）。
+      for (let i = 0, p = 0, n = width * height; i < n; i++, p += 4) {
+        const a = mask[i]
+        pixels[p + 3] = a
+        if (a === 255) continue
+        if (a === 0) {
+          pixels[p] = 0
+          pixels[p + 1] = 0
+          pixels[p + 2] = 0
+          continue
+        }
+        // +127 是四舍五入
+        pixels[p] = (pixels[p] * a + 127) / 255 | 0
+        pixels[p + 1] = (pixels[p + 1] * a + 127) / 255 | 0
+        pixels[p + 2] = (pixels[p + 2] * a + 127) / 255 | 0
       }
       koffi.encode(bitsPtr, 'uint8_t', pixels, byteLength)
 

@@ -4,16 +4,17 @@
   "private": true,
   "description": "Select text in any Windows app, send it to a DSH agent, and read the answer in a small floating window.",
   "type": "module",
-  "main": "lib/index.js",
+  "main": "index.js",
   "license": "MIT",
   "exports": {
-    ".": "./lib/index.js",
+    ".": "./index.js",
     "./locale/*.json": "./locale/*.json",
     "./icon": "./icon.svg",
     "./package.json": "./package.json"
   },
   "files": [
-    "lib",
+    "index.js",
+    "companion",
     "locale/*.json",
     "docs",
     "icon.svg",

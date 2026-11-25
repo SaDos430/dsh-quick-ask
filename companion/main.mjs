@@ -114,16 +114,21 @@ function handleHostMessage(message) {
       socketReady = true
       log('host ready')
       break
-    case 'answer-start':
+    case 'answer-start': {
+      // 追问复用同一条会话：答案追加在后面，不清空。
+      const sameSession = message.sessionId === panel.sessionId && panel.answer !== ''
+      if (!sameSession) {
+        panel.answer = ''
+        panel.scroll = 0
+      }
       panel.sessionId = message.sessionId ?? ''
       panel.requestId = message.requestId ?? ''
-      panel.answer = ''
-      panel.scroll = 0
       panel.status = '正在思考…'
       panel.error = false
       panel.visible = true
       showPanel()
       break
+    }
     case 'delta':
       panel.answer += message.text ?? ''
       panel.status = '正在思考…'
@@ -403,7 +408,13 @@ function submitFollowup() {
   const question = panel.input.trim()
   if (question === '') return
   panel.input = ''
-  send({ type: 'ask', requestId: `${Date.now()}-${Math.random().toString(36).slice(2, 8)}`, text: selection?.text ?? '', question })
+  send({
+    type: 'ask',
+    requestId: `${Date.now()}-${Math.random().toString(36).slice(2, 8)}`,
+    text: selection?.text ?? '',
+    question,
+    sessionId: panel.sessionId,
+  })
   answerWindow.repaint()
 }
 

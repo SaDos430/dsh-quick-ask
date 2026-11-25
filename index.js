@@ -33,6 +33,8 @@ export function apply(ctx, config = {}) {
     const clients = new Set()
     /** @type {Map<string, { socket: any, dispose: () => void }>} */
     const turns = new Map()
+    /** @type {Map<string, { handle: any, agent: any }>} */
+    const sessions = new Map()
 
     const log = (message, ...rest) => {
       const logger = ctx.logger
@@ -114,6 +116,9 @@ export function apply(ctx, config = {}) {
     const child = spawn(process.execPath, [COMPANION_ENTRY], {
       env: {
         ...process.env,
+        // 伴生进程要能读 DSH 安装目录（asar）里的 koffi，而 koffi 的原生模块是按
+        // Electron 的 ABI 编译的：所以伴生进程必须跑在同一个 Electron 运行时上。
+        ELECTRON_RUN_AS_NODE: '1',
         DSH_QA_SOCKET: `127.0.0.1:${port}`,
         DSH_QA_TOKEN: token,
         // 伴生进程需要 koffi（native FFI）。它不在插件依赖里，而是从 DSH 安装目录借。
@@ -144,6 +149,14 @@ export function apply(ctx, config = {}) {
       clearTimeout(helloTimer)
       for (const turn of turns.values()) turn.dispose()
       turns.clear()
+      for (const entry of sessions.values()) {
+        try {
+          void entry.handle.dispose()
+        } catch {
+          /* ignore */
+        }
+      }
+      sessions.clear()
       for (const socket of clients) socket.destroy()
       clients.clear()
       try {
@@ -168,8 +181,10 @@ export function apply(ctx, config = {}) {
       const text = typeof message.text === 'string' ? message.text : ''
       if (text.trim() === '') return
       const requestId = typeof message.requestId === 'string' ? message.requestId : randomUUID()
+      const question = typeof message.question === 'string' ? message.question : ''
+      const reuseSessionId = typeof message.sessionId === 'string' ? message.sessionId : ''
       try {
-        await runTurn(requestId, text, typeof message.question === 'string' ? message.question : '', socket)
+        await runTurn(requestId, text, question, reuseSessionId, socket)
       } catch (error) {
         warn('turn failed', error)
         send(socket, {
@@ -180,20 +195,30 @@ export function apply(ctx, config = {}) {
       }
     }
 
-    /** 建一条全新会话，跑一轮，把流式输出推回伴生进程。 */
-    async function runTurn(requestId, text, question, socket) {
-      const sessionId = `session-${randomUUID()}`
-      const agentOptions = defaultAgentOptions(ctx)
-      const cwd = process.cwd()
+    /**
+     * 跑一轮：追问复用原会话，新的划词开一条新会话。
+     */
+    async function runTurn(requestId, text, question, reuseSessionId, socket) {
+      let entry = reuseSessionId === '' ? undefined : sessions.get(reuseSessionId)
+      let sessionId
 
-      const handle = await ctx.agents.create({
-        sessionId,
-        meta: { cwd },
-        ...agentOptions === undefined ? {} : { agentOptions },
-      })
-      const agent = handle.agent
-      await ensureUngrouped(ctx, sessionId)
+      if (entry === undefined) {
+        sessionId = `session-${randomUUID()}`
+        const agentOptions = defaultAgentOptions(ctx)
+        const cwd = process.cwd()
+        const handle = await ctx.agents.create({
+          sessionId,
+          meta: { cwd },
+          ...agentOptions === undefined ? {} : { agentOptions },
+        })
+        entry = { handle, agent: handle.agent }
+        sessions.set(sessionId, entry)
+        await ensureUngrouped(ctx, sessionId)
+      } else {
+        sessionId = reuseSessionId
+      }
 
+      const agent = entry.agent
       send(socket, { type: 'answer-start', requestId, sessionId })
 
       let settled = false

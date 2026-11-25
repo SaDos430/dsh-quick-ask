@@ -16,6 +16,8 @@ import { createServer } from 'node:net'
 import { randomBytes, randomUUID } from 'node:crypto'
 import { spawn } from 'node:child_process'
 import { fileURLToPath } from 'node:url'
+import fs from 'node:fs'
+import os from 'node:os'
 import path from 'node:path'
 
 const PLUGIN_ID = 'dsh-quick-ask'
@@ -23,6 +25,22 @@ const COMPANION_ENTRY = fileURLToPath(new URL('./companion/main.mjs', import.met
 
 /** 伴生进程连上来后，第一条消息必须是 hello。 */
 const HELLO_TIMEOUT_MS = 10_000
+
+/** 宿主侧的诊断日志（ctx.logger 的输出在桌面端不好翻）。 */
+const HOST_LOG = path.join(os.tmpdir(), 'dsh-quick-ask-host.log')
+
+function appendHostLog(line) {
+  try {
+    try {
+      if (fs.statSync(HOST_LOG).size > 256 * 1024) fs.renameSync(HOST_LOG, `${HOST_LOG}.1`)
+    } catch {
+      /* 文件还不存在 */
+    }
+    fs.appendFileSync(HOST_LOG, `${new Date().toISOString()} ${line}\n`)
+  } catch {
+    /* 日志失败不影响功能 */
+  }
+}
 
 export const inject = ['agents']
 
@@ -35,16 +53,22 @@ export function apply(ctx, config = {}) {
     const turns = new Map()
     /** @type {Map<string, { handle: any, agent: any }>} */
     const sessions = new Map()
+    /** 只在前几次打流式帧诊断，避免刷屏。 */
+    let debugFrames = 0
 
     const log = (message, ...rest) => {
+      const line = `[${PLUGIN_ID}] ${message}${rest.length > 0 ? ' ' + rest.map(String).join(' ') : ''}`
+      appendHostLog(line)
       const logger = ctx.logger
-      if (logger && typeof logger.info === 'function') logger.info(`[${PLUGIN_ID}] ${message}`, ...rest)
-      else console.log(`[${PLUGIN_ID}] ${message}`, ...rest)
+      if (logger && typeof logger.info === 'function') logger.info(line)
+      else console.log(line)
     }
     const warn = (message, ...rest) => {
+      const line = `[${PLUGIN_ID}] ${message}${rest.length > 0 ? ' ' + rest.map(String).join(' ') : ''}`
+      appendHostLog(`WARN ${line}`)
       const logger = ctx.logger
-      if (logger && typeof logger.warn === 'function') logger.warn(`[${PLUGIN_ID}] ${message}`, ...rest)
-      else console.warn(`[${PLUGIN_ID}] ${message}`, ...rest)
+      if (logger && typeof logger.warn === 'function') logger.warn(line, ...rest)
+      else console.warn(line)
     }
 
     const send = (socket, payload) => {
@@ -83,6 +107,7 @@ export function apply(ctx, config = {}) {
               return
             }
             clients.add(socket)
+            clearTimeout(helloTimer)
             send(socket, { type: 'ready' })
             log('companion connected')
             continue
@@ -224,6 +249,15 @@ export function apply(ctx, config = {}) {
       let settled = false
       let offStream = () => {}
       let offError = () => {}
+      /** 本轮已经推给伴生进程的字符数；用来判断要不要走兜底。 */
+      let streamedLength = 0
+      /** 本轮开始时的会话序号，兜底读持久消息时用。 */
+      let startSeq = 0
+      try {
+        startSeq = Number(agent.session?.seq ?? 0)
+      } catch {
+        startSeq = 0
+      }
       const dispose = () => {
         if (settled) return
         settled = true
@@ -241,13 +275,32 @@ export function apply(ctx, config = {}) {
         if (!frame) return
         if (frame.type === 'chunk') {
           const chunk = frame.chunk
+          const kind = `${chunk?.type ?? 'unknown'}`
+          // 只在开头几条打日志：形状不对时能一眼看出来。
+          if (streamedLength === 0 && debugFrames < 8) {
+            debugFrames += 1
+            log(`stream chunk: ${kind}`)
+          }
           if (chunk?.type === 'text-delta' && typeof chunk.text === 'string') {
+            streamedLength += chunk.text.length
             send(socket, { type: 'delta', requestId, text: chunk.text })
           }
           return
         }
         if (frame.type === 'end') {
           if (frame.outcome?.kind === 'committed') {
+            // 兜底：流式帧没给出文本时（形状变化或空增量），从已提交的
+            // assistant/message 里把正文读出来补发一次。
+            if (streamedLength === 0) {
+              const text = lastAssistantText(agent, startSeq)
+              if (text !== '') {
+                log(`no streamed text; recovered ${text.length} chars from the session log`)
+                send(socket, { type: 'delta', requestId, text })
+                streamedLength = text.length
+              } else {
+                log('no streamed text and nothing committed to the session log')
+              }
+            }
             send(socket, { type: 'done', requestId, sessionId })
           } else {
             send(socket, { type: 'error', requestId, message: '回答未完成' })
@@ -273,8 +326,40 @@ export function apply(ctx, config = {}) {
   })
 }
 
-/** 拼这一轮的提示词：选区是主体，问题是可选的补充要求。 */
-function buildPrompt(selection, question) {
+/**
+ * 从会话日志里取本轮最后一条 assistant 消息的正文。
+ *
+ * 兜底用：`agent/assistant-stream` 的帧形状若发生变化（或模型只提交了消息、
+ * 没产生 text-delta 增量），流式通道就拿不到文字，这里直接读已提交的记录。
+ */
+function lastAssistantText(agent, fromSeq) {
+  try {
+    const session = agent?.session
+    if (!session) return ''
+    const end = Number(session.seq ?? 0)
+    for (let seq = end - 1; seq >= fromSeq; seq -= 1) {
+      let event
+      try {
+        event = session.eventAt(seq)
+      } catch {
+        continue
+      }
+      if (event?.type !== 'assistant/message') continue
+      const content = event.data?.message?.content
+      if (!Array.isArray(content)) continue
+      const text = content
+        .filter((block) => block?.type === 'text' && typeof block.text === 'string')
+        .map((block) => block.text)
+        .join('')
+      if (text !== '') return text
+    }
+    return ''
+  } catch (error) {
+    return ''
+  }
+}
+
+/** 拼这一轮的提示词：选区是主体，问题是可选的补充要求。 */function buildPrompt(selection, question) {
   const ask = question.trim()
   const head = ask === ''
     ? '用户刚刚选中了下面这段文字。请解释它的含义：如果是一个术语、缩写、公式或代码，请说明它是什么、在什么场景下用、以及容易混淆的地方。'

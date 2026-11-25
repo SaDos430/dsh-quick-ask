@@ -10,6 +10,9 @@
  */
 
 import net from 'node:net'
+import fs from 'node:fs'
+import os from 'node:os'
+import path from 'node:path'
 import { createApi, declareDpiAwareness, readWorkArea } from './win32.mjs'
 import { createWindowKit, runLoop } from './window.mjs'
 import { createGestureDetector } from './gesture.mjs'
@@ -73,12 +76,33 @@ const panel = {
 let socket = null
 let socketReady = false
 
-/* ------------------------------------------------------------------ */
-/* 与宿主通信                                                          */
-/* ------------------------------------------------------------------ */
+/**
+ * 文件日志。
+ *
+ * 装进 DSH 后伴生进程的 stdout 会被宿主接管（宿主侧用 ctx.logger 输出），
+ * 出了问题不好翻。这里额外写一份到 %TEMP%，方便排查，超过 256KB 就滚一次。
+ */
+const LOG_FILE = path.join(os.tmpdir(), 'dsh-quick-ask-companion.log')
 
+function appendLog(line) {
+  try {
+    try {
+      const stat = fs.statSync(LOG_FILE)
+      if (stat.size > 256 * 1024) fs.renameSync(LOG_FILE, `${LOG_FILE}.1`)
+    } catch {
+      /* 文件还不存在 */
+    }
+    fs.appendFileSync(LOG_FILE, `${new Date().toISOString()} ${line}\n`)
+  } catch {
+    /* 日志失败不影响功能 */
+  }
+}
+
+/** 与宿主通信 */
 function log(message) {
-  console.log(`[quick-ask] ${message}`)
+  const line = `[quick-ask] ${message}`
+  console.log(line)
+  appendLog(line)
 }
 
 function send(payload) {
@@ -132,6 +156,15 @@ function connect() {
 }
 
 function handleHostMessage(message) {
+  if (message?.type !== 'delta') log(`host -> ${message?.type ?? 'unknown'}`)
+  try {
+    dispatchHostMessage(message)
+  } catch (error) {
+    log(`handler failed for ${message?.type}: ${error instanceof Error ? error.stack ?? error.message : String(error)}`)
+  }
+}
+
+function dispatchHostMessage(message) {
   switch (message?.type) {
     case 'ready':
       socketReady = true
@@ -480,6 +513,7 @@ function showPanel() {
   const height = Math.round((panel.expanded ? 560 : 340) * scale)
   const { x, y } = panelPosition(width, height)
   answerWindow.show(x, y, width, height, Math.round(10 * scale))
+  log(`panel shown at (${x},${y}) size ${width}x${height} hwnd=${String(answerWindow.hwnd)}`)
   // 新窗口刚出现时光标可能已经停在某个控件上，这里清一下等下一次 WM_MOUSEMOVE。
   panel.hover = null
   // 故意**不**抢焦点：用户可能正在别处打字。只有点进追问框时才要焦点。
@@ -654,9 +688,35 @@ if (process.env.DSH_QA_SELFTEST !== undefined) {
 }
 
 let lastTick = Date.now()
+
+/**
+ * 调试钩子：如果 %TEMP%\dsh-quick-ask-ask.txt 存在，就读出内容、删掉文件，
+ * 把它当成一次划词直接发给宿主。用来在没有可靠选区的情况下验证真实 agent 链路。
+ */
+const ASK_TRIGGER = path.join(os.tmpdir(), 'dsh-quick-ask-ask.txt')
+let lastTriggerCheck = 0
+
+function checkAskTrigger() {
+  const now = Date.now()
+  if (now - lastTriggerCheck < 800) return
+  lastTriggerCheck = now
+  let text
+  try {
+    text = fs.readFileSync(ASK_TRIGGER, 'utf8')
+    fs.unlinkSync(ASK_TRIGGER)
+  } catch {
+    return
+  }
+  if (typeof text !== 'string' || text.trim() === '') return
+  log('debug ask trigger fired')
+  selection = { text: text.trim(), rect: undefined }
+  onSendToAgent()
+}
+
 await runLoop(kit, async () => {
   const now = Date.now()
   if (!panel.visible) gesture.tick()
+  checkAskTrigger()
   checkToolbarDismissal()
   if (toolbarVisible && now - toolbarShownAt > TOOLBAR_TIMEOUT_MS) hideToolbar('timeout')
   lastTick = now

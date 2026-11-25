@@ -1,5 +1,9 @@
-# 截屏（用于人工核对界面）。
-# 用法：pwsh -File tools/screenshot.ps1 <输出路径> [x y w h]
+# Capture the screen (full physical resolution).
+#
+# Declares PMv2 DPI awareness first: without it Windows virtualizes the screen
+# and CopyFromScreen returns a 1536x864 image of a 1920x1080 display, cropping
+# everything to the lower right. ASCII only (PowerShell 5.1 reads script files
+# with the ANSI code page).
 param(
   [string]$Out = "$env:TEMP\qa-shot.png",
   [int]$X = 0,
@@ -9,6 +13,15 @@ param(
 )
 Add-Type -AssemblyName System.Windows.Forms
 Add-Type -AssemblyName System.Drawing
+Add-Type -TypeDefinition @"
+using System;
+using System.Runtime.InteropServices;
+public class QaShotDpi {
+  [DllImport("user32.dll")] public static extern bool SetProcessDpiAwarenessContext(IntPtr value);
+}
+"@
+[QaShotDpi]::SetProcessDpiAwarenessContext([IntPtr](-4)) | Out-Null
+
 $bounds = [System.Windows.Forms.Screen]::PrimaryScreen.Bounds
 if ($W -le 0) { $W = $bounds.Width }
 if ($H -le 0) { $H = $bounds.Height }

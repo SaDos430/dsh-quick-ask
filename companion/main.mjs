@@ -168,7 +168,10 @@ let socketReady = false
  * 装进 DSH 后伴生进程的 stdout 会被宿主接管（宿主侧用 ctx.logger 输出），
  * 出了问题不好翻。这里额外写一份到 %TEMP%，方便排查，超过 256KB 就滚一次。
  */
-const LOG_FILE = path.join(os.tmpdir(), 'dsh-quick-ask-companion.log')
+/**
+ * 伴生进程连上来后，第一条消息必须是 hello。
+ */
+const LOG_FILE = process.env.DSH_QA_LOG ?? path.join(os.tmpdir(), 'dsh-quick-ask-companion.log')
 
 function appendLog(line) {
   try {
@@ -728,6 +731,9 @@ function closePanel() {
   panel.visible = false
   panel.hover = null
   panel.inputFocused = false
+  // 追问框里的内容只属于这一次面板：关掉就清空，
+  // 否则下次打开（或者下一次划词）还留着上次粘贴的半截话。
+  panel.input = ''
   // 通知宿主：这条会话用完了。keep=true 时只释放不删文件。
   if (panel.sessionId !== '') {
     send({ type: 'release', sessionId: panel.sessionId, keep: panel.keep })
@@ -826,6 +832,9 @@ function onSendToAgent() {
   // 新的一次查询从「不保留」开始，状态也清空。
   panel.keep = false
   panel.status = ''
+  // 追问框是上一次面板的残留，新查询不该带着它。
+  panel.input = ''
+  panel.inputFocused = false
   panel.answer = ''
   panel.status = '正在思考…'
   panel.error = false
@@ -915,7 +924,7 @@ let lastTick = Date.now()
  * 调试钩子：如果 %TEMP%\dsh-quick-ask-ask.txt 存在，就读出内容、删掉文件，
  * 把它当成一次划词直接发给宿主。用来在没有可靠选区的情况下验证真实 agent 链路。
  */
-const ASK_TRIGGER = path.join(os.tmpdir(), 'dsh-quick-ask-ask.txt')
+const ASK_TRIGGER = process.env.DSH_QA_TRIGGER ?? path.join(os.tmpdir(), 'dsh-quick-ask-ask.txt')
 let lastTriggerCheck = 0
 
 function checkAskTrigger() {

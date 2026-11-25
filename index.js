@@ -53,8 +53,6 @@ export function apply(ctx, config = {}) {
     const turns = new Map()
     /** @type {Map<string, { handle: any, agent: any }>} */
     const sessions = new Map()
-    /** 只在前几次打流式帧诊断，避免刷屏。 */
-    let debugFrames = 0
 
     const log = (message, ...rest) => {
       const line = `[${PLUGIN_ID}] ${message}${rest.length > 0 ? ' ' + rest.map(String).join(' ') : ''}`
@@ -331,14 +329,23 @@ export function apply(ctx, config = {}) {
       let settled = false
       let offStream = () => {}
       let offError = () => {}
+      /** 本轮出现过的帧类型，用来打一次性的诊断日志。 */
+      const seenChunkKinds = new Set()
       /** 本轮已经推给伴生进程的字符数；用来判断要不要走兜底。 */
       let streamedLength = 0
       /** 本轮开始时的会话序号，兜底读持久消息时用。 */
       let startSeq = 0
+      /** 本轮开始时的消息条数，用来只认本轮新增的 assistant 消息。 */
+      let startMessageIndex = 0
       try {
         startSeq = Number(agent.session?.seq ?? 0)
       } catch {
         startSeq = 0
+      }
+      try {
+        startMessageIndex = agent.session?.deriveMessages?.().length ?? 0
+      } catch {
+        startMessageIndex = 0
       }
       const dispose = () => {
         if (settled) return
@@ -358,12 +365,15 @@ export function apply(ctx, config = {}) {
         if (frame.type === 'chunk') {
           const chunk = frame.chunk
           const kind = `${chunk?.type ?? 'unknown'}`
-          // 只在开头几条打日志：形状不对时能一眼看出来。
-          if (streamedLength === 0 && debugFrames < 8) {
-            debugFrames += 1
+          // 每轮每种帧类型只记一次：形状不对时能一眼看出是哪一种。
+          if (!seenChunkKinds.has(kind)) {
+            seenChunkKinds.add(kind)
             log(`stream chunk: ${kind}`)
           }
-          if (chunk?.type === 'text-delta' && typeof chunk.text === 'string') {
+          // text-delta 是正文；别的类型只要带字符串 text 也一并转发，
+          // 免得换了模型/换了承载方就一个字都收不到。
+          const isReasoning = kind === 'reasoning-delta'
+          if (!isReasoning && typeof chunk?.text === 'string' && chunk.text !== '') {
             streamedLength += chunk.text.length
             send(socket, { type: 'delta', requestId, text: chunk.text })
           }
@@ -374,7 +384,7 @@ export function apply(ctx, config = {}) {
             // 兜底：流式帧没给出文本时（形状变化或空增量），从已提交的
             // assistant/message 里把正文读出来补发一次。
             if (streamedLength === 0) {
-              const text = lastAssistantText(agent, startSeq)
+              const text = lastAssistantText(agent, startSeq, startMessageIndex)
               if (text !== '') {
                 log(`no streamed text; recovered ${text.length} chars from the session log`)
                 send(socket, { type: 'delta', requestId, text })
@@ -385,6 +395,7 @@ export function apply(ctx, config = {}) {
             }
             send(socket, { type: 'done', requestId, sessionId })
           } else {
+            log(`turn ended with outcome: ${frame.outcome?.kind ?? 'unknown'}`)
             send(socket, { type: 'error', requestId, message: '回答未完成' })
           }
           dispose()
@@ -409,15 +420,38 @@ export function apply(ctx, config = {}) {
 }
 
 /**
- * 从会话日志里取本轮最后一条 assistant 消息的正文。
+ * 从会话里取本轮最后一条 assistant 消息的正文。
  *
- * 兜底用：`agent/assistant-stream` 的帧形状若发生变化（或模型只提交了消息、
- * 没产生 text-delta 增量），流式通道就拿不到文字，这里直接读已提交的记录。
+ * 兜底用：有的模型（尤其是带推理的）只把正文提交进会话日志，
+ * 不产生 text-delta 增量，流式通道就拿不到文字。
+ *
+ * 注意消息正文的形状：事件里是 `data.content`（不是 `data.message.content`），
+ * 之前读错字段，兜底一直失效，面板显示空白。
  */
-function lastAssistantText(agent, fromSeq) {
+function lastAssistantText(agent, fromSeq, fromMessageIndex) {
+  const session = agent?.session
+  if (!session) return ''
+
+  // 首选：deriveMessages() 直接给出消息列表。
   try {
-    const session = agent?.session
-    if (!session) return ''
+    const messages = session.deriveMessages()
+    for (let i = messages.length - 1; i >= 0; i--) {
+      // 只认本轮新增的消息，避免把上一轮的回答当成这一轮的。
+      if (fromMessageIndex !== undefined && i < fromMessageIndex) break
+      const message = messages[i]
+      if (message?.role !== 'assistant') continue
+      const text = (message.content ?? [])
+        .filter((block) => block?.type === 'text' && typeof block.text === 'string')
+        .map((block) => block.text)
+        .join('')
+      if (text !== '') return text
+    }
+  } catch (error) {
+    /* deriveMessages 不可用就退回按事件扫 */
+  }
+
+  // 回退：按事件序号扫 assistant/message。
+  try {
     const end = Number(session.seq ?? 0)
     for (let seq = end - 1; seq >= fromSeq; seq -= 1) {
       let event
@@ -427,7 +461,7 @@ function lastAssistantText(agent, fromSeq) {
         continue
       }
       if (event?.type !== 'assistant/message') continue
-      const content = event.data?.message?.content
+      const content = event.data?.content ?? event.data?.message?.content
       if (!Array.isArray(content)) continue
       const text = content
         .filter((block) => block?.type === 'text' && typeof block.text === 'string')
@@ -436,7 +470,7 @@ function lastAssistantText(agent, fromSeq) {
       if (text !== '') return text
     }
     return ''
-  } catch (error) {
+  } catch {
     return ''
   }
 }

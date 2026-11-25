@@ -60,6 +60,21 @@ DSH 桌面端的宿主本身就跑在 `DeepSeek Harness.exe --expose-internals`�
 工具条额外加 `WS_EX_NOACTIVATE`（划词时不抢当前应用的焦点），
 回答面板不加（追问框需要键盘焦点，且点击输入框时才抢）。
 
+### 4.1 koffi 的两个坑（都踩过）
+
+1. **结构体出参不会自动回写**。`GetMonitorInfoW(monitor, jsObject)` 返回 true，
+   但 JS 对象里永远是零。必须 `koffi.alloc` + `koffi.encode` 写入 → 调用 →
+   `koffi.decode` 读回（或直接传 `Buffer` 再 decode）。
+   症状：工作区读成 `{0,0,0,0}`，工具条被"夹"到屏幕左上角。
+2. **宽字符串要传 Buffer**。`const uint16_t*` 形参不接受 JS 字符串，
+   要用 `Buffer.from(s + '\0', 'utf16le')`。
+
+### 4.2 工具条落点
+
+UIA 的选区矩形在部分应用里缺失（记事本就只给 `text` + `pid`）。所以落点是
+「有矩形就贴矩形右下角，没有就用鼠标松开的位置」，并且夹在**该显示器的工作区**内
+（`GetMonitorInfoW.rcWork`，注意排除任务栏）。
+
 ### 5. 会话策略：每次划词一条新会话
 
 `ctx.agents.create({ sessionId: 'session-<uuid>', meta: { cwd } })`。

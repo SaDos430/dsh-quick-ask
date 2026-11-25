@@ -20,7 +20,7 @@ import { sleep } from './util.mjs'
 const TOOLBAR_TIMEOUT_MS = 12_000
 
 const api = createApi()
-declareDpiAwareness(api)
+const dpiAware = declareDpiAwareness(api)
 
 const kit = createWindowKit(api)
 const fonts = createFontCache(api)
@@ -163,14 +163,14 @@ const toolbar = kit.create({
   onHitTest() {
     return api.HTCLIENT
   },
+  onDown(point) {
+    log(`toolbar down at (${point.x},${point.y})`)
+  },
   onClick(point) {
-    const layout = layoutToolbar(toolbarScale())
-    const button = layout.button
-    if (point.x >= button.left && point.x <= button.right && point.y >= button.top && point.y <= button.bottom) {
-      onSendToAgent()
-      return
-    }
-    hideToolbar()
+    // 整个工具条只有一个动作：点哪儿都算「发给 Agent」。
+    // 不做按钮矩形判定——边缘点偏一格就变成"点了没反应"，不值得。
+    log(`toolbar up at (${point.x},${point.y})`)
+    onSendToAgent()
   },
 })
 
@@ -183,17 +183,36 @@ function toolbarScale() {
   }
 }
 
-function showToolbar(text, rect) {
-  selection = { text, rect }
+function showToolbar(text, rect, anchor) {
+  selection = { text, rect: rect ?? anchor }
   const scale = toolbarScale()
   const layout = layoutToolbar(scale)
   const width = Math.round(layout.button.right + layout.padding)
   const height = layout.height
-  const x = rect?.x ?? 0
-  const y = rect?.y ?? 0
-  toolbar.show(x, y + (rect?.height ?? 0) + 8, width, height)
+  const position = toolbarPosition(rect, anchor, width, height, scale)
+  toolbar.show(position.x, position.y, width, height)
   toolbarVisible = true
   toolbarShownAt = Date.now()
+  log(`toolbar shown at (${position.x},${position.y}) size ${width}x${height} rect=${JSON.stringify(rect ?? null)} anchor=${JSON.stringify(anchor ?? null)}`)
+}
+
+/** 工具条落点：贴着选区右下角；选区矩形缺失时退回到鼠标松开的位置。 */
+function toolbarPosition(rect, anchor, width, height, scale) {
+  const gap = Math.round(8 * scale)
+  const hasRect = rect !== undefined && rect !== null && typeof rect.width === 'number' && rect.width > 0
+  const baseX = hasRect ? rect.x + rect.width : (anchor?.x ?? 0)
+  const baseY = hasRect ? rect.y + rect.height : (anchor?.y ?? 0)
+  let x = baseX + gap
+  let y = baseY + gap
+
+  const work = readWorkArea(api, baseX, baseY)
+  if (work !== undefined) {
+    if (x + width > work.right - 4) x = Math.max(work.left + 4, baseX - width - gap)
+    if (y + height > work.bottom - 4) y = Math.max(work.top + 4, baseY - height - gap)
+    if (x < work.left + 4) x = work.left + 4
+    if (y < work.top + 4) y = work.top + 4
+  }
+  return { x: Math.round(x), y: Math.round(y) }
 }
 
 function hideToolbar() {
@@ -371,18 +390,20 @@ function copyAnswer() {
 
 let reading = false
 
-async function onSelectionGesture() {
+async function onSelectionGesture(point) {
   if (reading) return
   reading = true
   try {
     const found = await reader.read()
-    if (found === undefined) return
-    showToolbar(found.text, {
-      x: found.x ?? 0,
-      y: found.y ?? 0,
-      width: found.width ?? 0,
-      height: found.height ?? 0,
-    })
+    if (found === undefined) {
+      log('selection gesture detected but no text could be read')
+      return
+    }
+    const rect =
+      typeof found.width === 'number' && found.width > 0
+        ? { x: found.x, y: found.y, width: found.width, height: found.height }
+        : undefined
+    showToolbar(found.text, rect, point)
   } catch (error) {
     log(`read failed: ${error instanceof Error ? error.message : String(error)}`)
   } finally {
@@ -418,8 +439,8 @@ function submitFollowup() {
   answerWindow.repaint()
 }
 
-const gesture = createGestureDetector(api, () => {
-  void onSelectionGesture()
+const gesture = createGestureDetector(api, (point) => {
+  void onSelectionGesture(point)
 })
 
 /* ------------------------------------------------------------------ */
@@ -427,6 +448,17 @@ const gesture = createGestureDetector(api, () => {
 /* ------------------------------------------------------------------ */
 
 connect()
+
+// 启动诊断：坐标系对不对全看这几个数（物理像素 vs DPI 虚拟化）。
+{
+  const cursor = [0, 0]
+  api.GetCursorPos(cursor)
+  const work = readWorkArea(api, Math.max(0, cursor[0]), Math.max(0, cursor[1]))
+  log(
+    `diagnostics: dpiAware=${dpiAware} cursor=${JSON.stringify(cursor)} work=${JSON.stringify(work ?? null)} ` +
+      `screen=${JSON.stringify({ x: api.GetSystemMetrics(0), y: api.GetSystemMetrics(1) })}`,
+  )
+}
 
 /**
  * 自测钩子：设置 DSH_QA_SELFTEST=1 后，3 秒自动弹工具条、再过 1.5 秒自动发送。

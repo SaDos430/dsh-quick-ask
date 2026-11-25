@@ -230,6 +230,7 @@ export function createApi() {
     ValidateRect: user32.func('bool __stdcall ValidateRect(void *hWnd, QA_RECT *rect)'),
     MonitorFromPoint: user32.func('void* __stdcall MonitorFromPoint(QA_POINT point, uint32 flags)'),
     GetMonitorInfoW: user32.func('bool __stdcall GetMonitorInfoW(void *monitor, QA_MONITORINFO *info)'),
+    GetSystemMetrics: user32.func('int __stdcall GetSystemMetrics(int index)'),
     GetModuleHandleW: kernel32.func('void* __stdcall GetModuleHandleW(const uint16_t *name)'),
     SetTimer: user32.func('uintptr __stdcall SetTimer(void *hWnd, uintptr id, uint32 ms, void *callback)'),
     KillTimer: user32.func('bool __stdcall KillTimer(void *hWnd, uintptr id)'),
@@ -292,24 +293,44 @@ export function wideString(text) {
   return Buffer.from(`${text}\0`, 'utf16le')
 }
 
-/** 声明 PER_MONITOR_AWARE_V2。必须在创建任何窗口之前调用。 */
+/** 声明 PER_MONITOR_AWARE_V2。必须在创建任何窗口之前调用。返回是否成功。 */
 export function declareDpiAwareness(api) {
   try {
-    api.SetProcessDpiAwarenessContext(BigInt(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2))
+    return api.SetProcessDpiAwarenessContext(BigInt(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2)) !== 0
   } catch {
     /* 老系统上会失败，坐标会落在系统 DPI 虚拟化里 */
+    return false
   }
 }
 
-/** 读某个物理点所在显示器的工作区（用来把窗口夹在屏幕内）。 */
+/**
+ * 读某个物理点所在显示器的工作区（用来把窗口夹在屏幕内）。
+ *
+ * 注意：koffi 对「结构体指针」出参**不会**自动把结果写回 JS 对象，
+ * 必须自己 alloc 一块原生内存、调用、再 decode 读回来。
+ * （踩过：直接传 JS 对象进去，读回来永远是零。）
+ */
 export function readWorkArea(api, x, y) {
   try {
     const monitor = api.MonitorFromPoint({ x, y }, 2 /* MONITOR_DEFAULTTONEAREST */)
     if (monitor === null || monitor === undefined) return undefined
-    const info = { cbSize: 0, rcMonitor: { left: 0, top: 0, right: 0, bottom: 0 }, rcWork: { left: 0, top: 0, right: 0, bottom: 0 }, dwFlags: 0 }
-    info.cbSize = api.koffi.sizeof('QA_MONITORINFO')
-    if (api.GetMonitorInfoW(monitor, info) === false) return undefined
-    return info.rcWork
+    const koffi = api.koffi
+    const slot = koffi.alloc('QA_MONITORINFO', 1)
+    try {
+      koffi.encode(slot, 'QA_MONITORINFO', {
+        cbSize: koffi.sizeof('QA_MONITORINFO'),
+        rcMonitor: { left: 0, top: 0, right: 0, bottom: 0 },
+        rcWork: { left: 0, top: 0, right: 0, bottom: 0 },
+        dwFlags: 0,
+      })
+      if (api.GetMonitorInfoW(monitor, slot) === false) return undefined
+      const info = koffi.decode(slot, 'QA_MONITORINFO')
+      const work = info.rcWork
+      if (work === undefined || work.right <= work.left || work.bottom <= work.top) return undefined
+      return work
+    } finally {
+      koffi.free(slot)
+    }
   } catch {
     return undefined
   }

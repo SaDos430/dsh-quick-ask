@@ -128,6 +128,7 @@ export function createWindowKit(api) {
       onPaint: options.onPaint ?? (() => {}),
       onHitTest: options.onHitTest,
       onClick: options.onClick,
+      onDown: options.onDown,
       onWheel: options.onWheel,
       onKey: options.onKey,
       handle(message, wParam, lParam) {
@@ -151,6 +152,11 @@ export function createWindowKit(api) {
             const code = state.onHitTest(point)
             if (typeof code === 'number') return code
             break
+          }
+          case api.WM_LBUTTONDOWN: {
+            // 按下也记一笔：有些情况下只有 down 没有 up，日志能区分这两种。
+            state.onDown?.(decodeLParamPoint(lParam))
+            return 0
           }
           case api.WM_LBUTTONUP: {
             const point = decodeLParamPoint(lParam)

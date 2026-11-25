@@ -331,6 +331,10 @@ export function apply(ctx, config = {}) {
       let offError = () => {}
       /** 本轮出现过的帧类型，用来打一次性的诊断日志。 */
       const seenChunkKinds = new Set()
+      /** 本轮出现过的 attempt 结束方式（committed / abandoned）。 */
+      const seenOutcomes = new Set()
+      /** 是否收到过 start 帧（收到就说明这一轮真的开跑了）。 */
+      let sawStart = false
       /** 本轮已经推给伴生进程的字符数；用来判断要不要走兜底。 */
       let streamedLength = 0
       /** 本轮开始时的会话序号，兜底读持久消息时用。 */
@@ -362,6 +366,11 @@ export function apply(ctx, config = {}) {
       offStream = agent.ctx.on('agent/assistant-stream', (payload) => {
         const frame = payload?.frame
         if (!frame) return
+        if (frame.type === 'start') {
+          sawStart = true
+          log(`stream start: turn=${frame.turn} step=${frame.step}`)
+          return
+        }
         if (frame.type === 'chunk') {
           const chunk = frame.chunk
           const kind = `${chunk?.type ?? 'unknown'}`
@@ -380,25 +389,15 @@ export function apply(ctx, config = {}) {
           return
         }
         if (frame.type === 'end') {
-          if (frame.outcome?.kind === 'committed') {
-            // 兜底：流式帧没给出文本时（形状变化或空增量），从已提交的
-            // assistant/message 里把正文读出来补发一次。
-            if (streamedLength === 0) {
-              const text = lastAssistantText(agent, startSeq, startMessageIndex)
-              if (text !== '') {
-                log(`no streamed text; recovered ${text.length} chars from the session log`)
-                send(socket, { type: 'delta', requestId, text })
-                streamedLength = text.length
-              } else {
-                log('no streamed text and nothing committed to the session log')
-              }
-            }
-            send(socket, { type: 'done', requestId, sessionId })
-          } else {
-            log(`turn ended with outcome: ${frame.outcome?.kind ?? 'unknown'}`)
-            send(socket, { type: 'error', requestId, message: '回答未完成' })
+          // 这里的 end 是**一次模型请求尝试**结束，不是一轮结束：
+          // 一轮里模型可以先调工具（assistant/attempt）再给正文（assistant/message），
+          // 之前在这里收工，后面的正文全丢了。整轮的结束信号见下面的 whenIdle。
+          const outcome = frame.outcome
+          if (!seenOutcomes.has(outcome?.kind)) {
+            seenOutcomes.add(outcome?.kind)
+            log(`stream attempt end: outcome=${outcome?.kind} event=${outcome?.eventType ?? '-'}`)
           }
-          dispose()
+          return
         }
       })
 
@@ -415,8 +414,51 @@ export function apply(ctx, config = {}) {
       turns.set(requestId, { socket, dispose })
 
       agent.followup(createUserMessage(buildPrompt(text, question)))
+
+      // 等整轮真正结束：agent 回到 idle。
+      void finishWhenIdle()
+
+      /**
+       * 等待 agent 回到空闲，然后收尾。
+       *
+       * 为什么要等「空闲」而不是某个 end 帧：一轮里可能有多个 attempt
+       * （工具调用 → 再回答），只有整个 agent 静下来，这一轮才真的结束。
+       */
+      async function finishWhenIdle() {
+        try {
+          // 先确认这一轮真的开跑了：followup 之后驱动是异步启动的，
+          // 直接调 whenIdle() 可能在轮子还没起来时就返回。
+          const started = Date.now() + 8000
+          while (Date.now() < started) {
+            if (sawStart || agent.status === 'running') break
+            await delay(25)
+          }
+          await agent.whenIdle()
+        } catch (error) {
+          warn('whenIdle failed', error)
+        }
+        if (settled) return
+        // 兜底：整轮没有流式正文时，从会话日志里把本轮的 assistant 消息取出来。
+        if (streamedLength === 0) {
+          const text = lastAssistantText(agent, startSeq, startMessageIndex)
+          if (text !== '') {
+            log(`no streamed text; recovered ${text.length} chars from the session log`)
+            send(socket, { type: 'delta', requestId, text })
+            streamedLength = text.length
+          } else {
+            log('no streamed text and nothing committed to the session log')
+          }
+        }
+        send(socket, { type: 'done', requestId, sessionId })
+        dispose()
+      }
     }
   })
+}
+
+/** 等一小会儿（毫秒）。 */
+function delay(ms) {
+  return new Promise((resolve) => setTimeout(resolve, ms))
 }
 
 /**

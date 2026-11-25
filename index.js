@@ -205,6 +205,169 @@ export function apply(ctx, config = {}) {
       }
     }
 
+    /**
+     * 维护通道：压缩会话、在工作区里开新会话。
+     *
+     * 这类操作必须由宿主来做（插件代码跑在宿主进程里才有这些服务），
+     * 所以伴生进程通过文件触发器把指令送过来。
+     */
+    async function handleAdmin(message) {
+      const action = typeof message.action === 'string' ? message.action : ''
+      try {
+        if (action === 'compact') {
+          const sessionId = typeof message.sessionId === 'string' ? message.sessionId : ''
+          await compactSession(sessionId, message.now === true)
+          return
+        }
+        if (action === 'handoff') {
+          const cwd = typeof message.cwd === 'string' ? message.cwd : ''
+          const prompt = typeof message.prompt === 'string' ? message.prompt : ''
+          const sessionId = await createHandoffSession(cwd, prompt)
+          log(`handoff session created: ${sessionId}`)
+          return
+        }
+        log(`unknown admin action: ${action}`)
+      } catch (error) {
+        warn(`admin ${action} failed`, error)
+      }
+    }
+
+    /**
+     * 压缩一条会话的历史。
+     *
+     * 压缩要求目标 agent **空闲**：正在跑的那一轮会被拒绝（'busy'）。
+     * 所以如果目标正在忙，就等它回到空闲再压缩——监听 agent/status 的
+     * 空闲转换，而不是直接调用。
+     */
+    async function compactSession(sessionId, now = false) {
+      const agent = ctx.agents?.get?.(sessionId)
+      if (agent === undefined) {
+        log(`no live agent for ${sessionId}`)
+        return
+      }
+      const run = async () => {
+        try {
+          const outcome = await runCompact(agent)
+          log(`compaction of ${sessionId}: ${outcome}`)
+        } catch (error) {
+          warn(`compaction of ${sessionId} failed`, error)
+        }
+      }
+      if (agent.status !== 'running' || now === true) {
+        await run()
+        return
+      }
+      // 目标还在忙：等它空闲下来再压。
+      log(`agent ${sessionId} is busy; compacting once it goes idle`)
+      const off = agent.ctx.on('agent/status', (payload) => {
+        if (payload?.status !== 'idle') return
+        off()
+        void run()
+      })
+    }
+
+    /**
+     * 真正去压一条会话。
+     *
+     * compaction 服务住在 **agent preset 的隔离作用域**里：
+     * dsh-web-app 把宿主层的 compaction-basic 关掉了（cordis.patch.yml 里
+     * `- id: compaction-basic / disabled: true`），真正在跑的是 preset 里
+     * 那个 cordis:group（isolate: { compaction: true }）。
+     * 隔离作用域里的服务对**兄弟作用域**不可见——插件挂在宿主层，
+     * `ctx.get('compaction')` 和 `agent.ctx.get('compaction')` 都是 undefined。
+     *
+     * 能摸到它的唯一入口是**命令注册表**：preset 里的 command-compact 注册了
+     * `/compact`，它的 handler 闭包捕获的是那个隔离作用域的 ctx，
+     * 于是 `ctx.compaction.compactNow(...)` 在那里能解析成功。
+     * 所以这里走 `commands.execute(agent, '/compact', ...)`。
+     */
+    async function runCompact(agent) {
+      const commands = ctx.get?.('commands')
+      if (commands === undefined || typeof commands.execute !== 'function') {
+        return 'no commands service'
+      }
+      let names = ''
+      try {
+        const list = commands.list?.(agent)
+        if (Array.isArray(list)) names = list.map((item) => item?.name).filter(Boolean).join(',')
+      } catch {
+        /* list 只是诊断用 */
+      }
+      const signal = new AbortController().signal
+      try {
+        const execution = await commands.execute(agent, '/compact', [], signal)
+        if (execution !== undefined) {
+          const result = execution.result
+          return `${result?.kind ?? 'unknown'}: ${result?.text ?? ''} [commands: ${names}]`
+        }
+      } catch (error) {
+        warn('executing /compact threw', error)
+        return `execute failed: ${error instanceof Error ? error.message : String(error)}`
+      }
+      // 命令没注册到（可能注册在 agent 看不见的作用域里），退回到直接找定义。
+      const definition = commands.find?.(agent, 'compact')
+      if (definition === undefined || typeof definition.handler !== 'function') {
+        return `/compact is not registered [commands: ${names}]`
+      }
+      const result = await definition.handler({
+        commandId: randomUUID(),
+        agent,
+        rawInput: '',
+        attachments: [],
+        signal,
+      })
+      return `${result?.kind ?? 'unknown'}: ${result?.text ?? ''}`
+    }
+
+    /**
+     * 在指定目录（= 工作区路径）里开一条新会话，并让它先回答一段交接说明。
+     *
+     * 和划词会话不同：这条**要**留在工作区里，所以不调用 ensureUngrouped。
+     */
+    async function createHandoffSession(cwd, prompt) {
+      if (cwd === '') throw new Error('handoff needs a cwd')
+      const sessionId = `session-${randomUUID()}`
+      const agentOptions = defaultAgentOptions(ctx)
+      const handle = await ctx.agents.create({
+        sessionId,
+        meta: { cwd },
+        ...agentOptions === undefined ? {} : { agentOptions },
+      })
+      sessions.set(sessionId, { handle, agent: handle.agent, keep: true })
+      // 挂到 cwd 对应的工作区：不然它和划词会话一样落在「未分组」。
+      const where = await attachToWorkspace(cwd, sessionId)
+      log(`handoff session ${sessionId}: ${where}`)
+      if (prompt !== '') {
+        handle.agent.followup(createUserMessage(prompt))
+      }
+      return sessionId
+    }
+
+    /**
+     * 把一条会话挂到它 cwd 对应的工作区下面。
+     *
+     * 直接 ctx.agents.create 出来的会话没人记账，就落在「未分组」。
+     * 工作区是按路径记的（registry.resolveByPath），所以按 cwd 反查再
+     * attachSession 就行——和 dsh-api-session-controller 建会话的流程一致。
+     */
+    async function attachToWorkspace(cwd, sessionId) {
+      try {
+        const registry = ctx.get?.('workspaceRegistry')
+        if (registry === undefined) return 'no workspace registry'
+        const workspace =
+          typeof registry.resolveByPath === 'function'
+            ? await registry.resolveByPath(cwd)
+            : undefined
+        if (workspace === undefined) return `no workspace for ${cwd}`
+        if (typeof workspace.attachSession !== 'function') return 'workspace cannot attach sessions'
+        await workspace.attachSession(sessionId)
+        return `attached to workspace ${workspace.title ?? workspace.id}`
+      } catch (error) {
+        warn(`could not attach ${sessionId} to a workspace`, error)
+        return 'attach failed'
+      }
+    }
+
     /** 处理伴生进程发来的消息。 */
     async function handleMessage(message, socket) {
       if (message?.type === 'log') {
@@ -224,6 +387,10 @@ export function apply(ctx, config = {}) {
         const entry = sessions.get(typeof message.sessionId === 'string' ? message.sessionId : '')
         if (entry !== undefined) entry.keep = message.keep === true
         log(`keep flag for ${message.sessionId} = ${message.keep === true}`)
+        return
+      }
+      if (message?.type === 'admin') {
+        await handleAdmin(message)
         return
       }
       if (message?.type !== 'ask') return

@@ -921,8 +921,13 @@ function releaseStuckDrag() {
 let lastTick = Date.now()
 
 /**
- * 调试钩子：如果 %TEMP%\dsh-quick-ask-ask.txt 存在，就读出内容、删掉文件，
- * 把它当成一次划词直接发给宿主。用来在没有可靠选区的情况下验证真实 agent 链路。
+ * 调试/维护钩子：如果 %TEMP%\dsh-quick-ask-ask.txt 存在，就读出内容、删掉文件。
+ *
+ * 内容有两种形态：
+ *  - 以 `{` 开头：JSON 维护指令，转给宿主（压缩会话、开新会话等）；
+ *  - 其他：一段划词文本，直接当成一次划词发给宿主。
+ *
+ * 这样在没有可靠选区的情况下也能驱动宿主做开发维护。
  */
 const ASK_TRIGGER = process.env.DSH_QA_TRIGGER ?? path.join(os.tmpdir(), 'dsh-quick-ask-ask.txt')
 let lastTriggerCheck = 0
@@ -939,8 +944,21 @@ function checkAskTrigger() {
     return
   }
   if (typeof text !== 'string' || text.trim() === '') return
+  const trimmed = text.trim()
+  if (trimmed.startsWith('{')) {
+    let command
+    try {
+      command = JSON.parse(trimmed)
+    } catch (error) {
+      log(`admin trigger is not valid JSON: ${error instanceof Error ? error.message : String(error)}`)
+      return
+    }
+    log(`admin trigger: ${command.action ?? 'unknown'}`)
+    send({ type: 'admin', ...command })
+    return
+  }
   log('debug ask trigger fired')
-  selection = { text: text.trim(), rect: undefined }
+  selection = { text: trimmed, rect: undefined }
   onSendToAgent()
 }
 

@@ -163,8 +163,11 @@ export function createSurface(api, width, height) {
         pixels[p + 1] = (pixels[p + 1] * a + 127) / 255 | 0
         pixels[p + 2] = (pixels[p + 2] * a + 127) / 255 | 0
       }
+      // alpha 就是外框圆角遮罩本身：面板内部一律不透明。
+      // （曾经试过给内部自绘块「挖洞」，结果洞里的 alpha=0，
+      //   背后的应用直接透进来——分层窗口只有一层 alpha，
+      //   挖洞并不会让「面板底色」透上来，只会让桌面透上来。）
       koffi.encode(bitsPtr, 'uint8_t', pixels, byteLength)
-
       const dstPointPtr = structPtr(koffi, 'QA_POINT', { x: Math.round(x), y: Math.round(y) })
       const sizePtr = structPtr(koffi, 'QA_SIZE', { cx: width, cy: height })
       const srcPointPtr = structPtr(koffi, 'QA_POINT', { x: 0, y: 0 })

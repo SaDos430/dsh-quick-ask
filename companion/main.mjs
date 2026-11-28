@@ -18,10 +18,14 @@ import { createWindowKit, runLoop } from './window.mjs'
 import { createGestureDetector } from './gesture.mjs'
 import { createSelectionReader, readClipboardText } from './selection.mjs'
 import { createFontCache, drawPanel, drawToolbar, layoutPanel, layoutToolbar, panelHitTest, panelIsClickable, setGdiplus } from './paint.mjs'
+
 import { createGdiplus } from './gdiplus.mjs'
 import { sleep } from './util.mjs'
 
 const TOOLBAR_TIMEOUT_MS = 12_000
+
+/** 插件版本号（由宿主通过 DSH_QA_VERSION 传进来），只用于日志标记。 */
+const VERSION = process.env.DSH_QA_VERSION ?? 'unknown'
 
 const api = createApi()
 const dpiAware = declareDpiAwareness(api)
@@ -54,6 +58,20 @@ try {
   handCursor = api.LoadCursorW(null, 32649)
 } catch {
   handCursor = undefined
+}
+
+/**
+ * 文本光标（IDC_IBEAM），追问输入框用。
+ *
+ * 输入框是一块自己画的矩形，不是真的 EDIT 控件，所以系统不知道
+ * 「这里可以打字」——光标得自己换。悬停进去换成 I 型，
+ * 点了之后保持 I 型（输入框获得焦点）。
+ */
+let ibeamCursor
+try {
+  ibeamCursor = api.LoadCursorW(null, 32513 /* IDC_IBEAM */)
+} catch {
+  ibeamCursor = undefined
 }
 
 /** 缩放光标（按边/角）。 */
@@ -189,7 +207,7 @@ function appendLog(line) {
 
 /** 与宿主通信 */
 function log(message) {
-  const line = `[quick-ask] ${message}`
+  const line = `[quick-ask@${VERSION}] ${message}`
   console.log(line)
   appendLog(line)
 }
@@ -519,6 +537,8 @@ const answerWindow = kit.create({
   },
   onMouseLeave() {
     if (panel.dragThumb !== null || panel.resize !== null) return
+    // 鼠标离开窗口时输入框仍然保持焦点：
+    // 光标（I 型）要留着，让人知道还能接着打字。
     if (panel.hover === null) return
     panel.hover = null
     answerWindow.repaint()
@@ -533,6 +553,9 @@ const answerWindow = kit.create({
     if (edge !== null) return resizeCursor(edge)
     const id = panelHitTest(panelScale(), answerWindow.width, answerWindow.height, point, panel.flow)
     if (id === 'header') return undefined
+    // 追问输入框：I 型光标。这是「这里能打字」最直观的提示，
+    // 输入框是自绘矩形，没有系统控件替我们表达这件事。
+    if (id === 'input') return ibeamCursor ?? undefined
     return panelIsClickable(id) ? handCursor : undefined
   },
   onCaptureLost() {
@@ -606,10 +629,17 @@ const answerWindow = kit.create({
       return
     }
     panel.inputFocused = false
+    answerWindow.repaint()
     if (id === 'copy') copyAnswer()
     else if (id === 'expand') toggleExpand()
     else if (id === 'keep') toggleKeep()
     else if (id === 'close') closePanel()
+  },
+  onBlur() {
+    // 窗口失去键盘焦点：输入框不再收字，I 型光标也要灭掉。
+    if (!panel.inputFocused) return
+    panel.inputFocused = false
+    answerWindow.repaint()
   },
   onWheel(delta) {
     const flow = panel.flow
@@ -888,6 +918,9 @@ connect()
 /**
  * 自测钩子：设置 DSH_QA_SELFTEST=1 后，3 秒自动弹工具条、再过 1.5 秒自动发送。
  * 用来在没有真实划词的情况下验证界面。
+ *
+ * 另外设 DSH_QA_SELFTEST_FOCUS=1 会在面板弹出后再点一下追问框，
+ * 用来检查聚焦态（蓝框 + I 型光标）。
  */
 if (process.env.DSH_QA_SELFTEST !== undefined) {
   setTimeout(() => {
@@ -896,6 +929,13 @@ if (process.env.DSH_QA_SELFTEST !== undefined) {
   setTimeout(() => {
     onSendToAgent()
   }, 4500)
+  if (process.env.DSH_QA_SELFTEST_FOCUS !== undefined) {
+    setTimeout(() => {
+      panel.inputFocused = true
+      answerWindow.repaint()
+      log('selftest: input focused')
+    }, 6000)
+  }
 }
 
 /**

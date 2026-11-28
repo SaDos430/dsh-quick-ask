@@ -159,6 +159,8 @@ export function createWindowKit(api) {
     const render = (x, y) => {
       const s = ensureSurface(state.width, state.height)
       s.clear()
+      // 自绘的圆角块登记成「洞」：alpha 遮罩会在那些位置留空，
+      // 块与块之间仍是面板底色，不会有方块盖住外框圆角。
       state.onPaint({ hdc: s.hdc, width: state.width, height: state.height })
       // 标记：这次尺寸变化是我们自己造成的，不是用户拖边。
       state.applying = true
@@ -194,6 +196,8 @@ export function createWindowKit(api) {
       onWheel: options.onWheel,
       onKey: options.onKey,
       onChar: options.onChar,
+      /** 窗口失去键盘焦点（WM_KILLFOCUS）。 */
+      onBlur: options.onBlur,
       handle(message, wParam, lParam) {
         switch (message) {
           case api.WM_PAINT: {
@@ -340,6 +344,11 @@ export function createWindowKit(api) {
             // WM_CHAR 才是「字符」：WM_KEYDOWN 只给虚拟键码，
             // 中文、标点、大小写都得靠它（输入法合成出来的也是走这里）。
             state.onChar?.(Number(wParam))
+            return 0
+          }
+          case api.WM_KILLFOCUS: {
+            // 焦点没了就不要再收字：输入框的光标也要灭掉。
+            state.onBlur?.()
             return 0
           }
           case api.WM_CLOSE:

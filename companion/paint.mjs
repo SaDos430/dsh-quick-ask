@@ -25,6 +25,15 @@ export const THEME = {
   muted: rgb(0xa0, 0xa0, 0xa0),
   selectionBg: rgb(0x1c, 0x1c, 0x1c),
   inputBg: rgb(0x12, 0x12, 0x12),
+  // 追问框获得焦点：底色提亮 + 蓝色描边。
+  // 蓝是整个面板里唯一的彩色，一眼就能和「只是鼠标悬停」区分开。
+  inputFocusBg: rgb(0x1a, 0x1f, 0x28),
+  focusBorder: rgb(0x4f, 0x9c, 0xff),
+  // 追问区（composer）容器：比输入框更亮一档的底 + 稍亮的描边，
+  // 让「输入框 + 按钮」整体读成一个独立的对话框，而不是答案区下面的散件。
+  composerBg: rgb(0x0e, 0x0e, 0x0e),
+  composerBorder: rgb(0x5a, 0x5a, 0x5a),
+  composerAccent: rgb(0x4f, 0x9c, 0xff),
   codeBg: rgb(0x16, 0x16, 0x16),
   // 悬停反馈：底色微微变浅、描边提亮。
   hoverBg: rgb(0x22, 0x22, 0x22),
@@ -170,6 +179,18 @@ function roundRect(api, hdc, rect, radius, fillColor, borderColor) {
   }
 }
 
+/**
+ * 铺一块**圆角**底色（可选描边）。
+ *
+ * 为什么不能先 `fill()` 再 `roundRect()`：GDI 的 FillRect 是硬矩形，
+ * 会把圆角外的四个角也涂上底色。分层窗口的 alpha 只有外框一层，
+ * 这些多涂出来的角就会变成「方块」，盖住面板的圆角。
+ * 直接用 GDI+ 的圆角路径填充，角上本来就是背景色，形状自然对。
+ */
+function fillRound(api, hdc, rect, radius, fillColor, borderColor) {
+  roundRect(api, hdc, rect, radius, fillColor, borderColor)
+}
+
 function drawText(api, hdc, font, text, rect, color, format = api.DT_LEFT) {
   api.SetBkMode(hdc, api.TRANSPARENT)
   api.SetTextColor(hdc, color)
@@ -246,16 +267,25 @@ export function drawToolbar(api, hdc, { width, height, scale, fonts, hovering })
 
 export function layoutPanel(scale) {
   const header = Math.round(38 * scale)
-  const footer = Math.round(44 * scale)
+  // 状态行（答案下方的灰字）只占一行字的高度。
+  const footer = Math.round(20 * scale)
   const gap = Math.round(10 * scale)
   const pad = Math.round(14 * scale)
   const selectionHeight = Math.round(46 * scale)
+  // 追问区单独占一条带子：比普通行高一点，好让「输入框 + 按钮」整体
+  // 读成一个对话框，而不是答案区下面随便挂着几块控件。
+  const composerHeight = Math.round(34 * scale)
+  // 追问区容器离面板底边的距离。
+  // 必须 ≥ 面板圆角半径（10*scale），否则容器的直角会盖住面板底部的圆角。
+  const composerMargin = Math.round(12 * scale)
   return {
     header,
     footer,
     gap,
     pad,
     selectionHeight,
+    composerHeight,
+    composerMargin,
     closeButton: {
       left: 0,
       top: 0,
@@ -291,9 +321,17 @@ export function panelGeometry(scale, width, height) {
   const layout = layoutPanel(scale)
   const inset = Math.max(1, Math.round(scale))
   const pad = layout.pad
-  const footerTop = height - layout.footer
-  const rowTop = footerTop + Math.round(8 * scale)
-  const rowBottom = height - Math.round(8 * scale)
+  // 自下往上排（每一块都必须完整落在面板内，且不碰面板四角的圆角）：
+  //   追问区容器 → 输入框/按钮那一行 → 状态行 → 正文区
+  const composerMargin = layout.composerMargin
+  const composerPad = Math.round(6 * scale)
+  const composerBottom = height - composerMargin
+  const composerTop = composerBottom - layout.composerHeight - composerPad * 2
+  const rowTop = composerTop + composerPad
+  const rowBottom = rowTop + layout.composerHeight
+  const statusBottom = composerTop - Math.round(4 * scale)
+  const statusTop = statusBottom - layout.footer
+  const footerTop = statusTop - Math.round(4 * scale)
   const buttonWidth = Math.round(46 * scale)
 
   const buttons = []
@@ -319,14 +357,38 @@ export function panelGeometry(scale, width, height) {
       right: width - inset,
       bottom: layout.header,
     },
+    // 追问区容器：输入框和四个按钮都落在这一块里面，
+    // 外面再套一圈底色 + 描边，整块读成一个对话框。
+    composer: {
+      left: composerMargin,
+      top: composerTop,
+      right: width - composerMargin,
+      bottom: composerBottom,
+    },
+    // 「追问」标签：composer 左侧竖条右边的那一小块。
+    composerLabel: {
+      left: composerMargin + Math.round(8 * scale),
+      top: rowTop,
+      right: composerMargin + Math.round(42 * scale),
+      bottom: rowBottom,
+    },
     input: {
-      left: pad,
+      // 输入框左边界要让开「追问」标签。
+      left: composerMargin + Math.round(48 * scale),
       top: rowTop,
       // 输入框右边界要让开全部按钮（按钮数量变了这里自动跟着变）。
       right: width - pad - buttonWidth * order.length - Math.round(6 * scale),
       bottom: rowBottom,
     },
     buttons,
+    // 状态行（答案下方的灰字）所在的那一条。
+    status: {
+      left: pad,
+      top: statusTop,
+      right: width - pad,
+      bottom: statusBottom,
+    },
+    // 正文区下边界 = 状态行上方留 4px。
     footerTop,
   }
 }
@@ -372,6 +434,43 @@ export function panelIsClickable(id) {
     id === 'scroll-thumb' ||
     id === 'scroll-track'
   )
+}
+
+/**
+ * 文本光标（IDC_IBEAM）：悬停/聚焦在追问输入框上时在文字末尾画一根竖线。
+ *
+ * 这是「选中反馈」的落点：输入框是自绘的，没有系统的 caret，
+ * 所以聚焦与否只能靠这根竖线 + 边框提亮来表达。
+ *
+ * @param {number} scale
+ * @param {number} fontSize 字号（物理像素）
+ * @param {string} text 已输入的文字
+ * @param {number} textLeft 文字起点 x（物理像素）
+ * @param {number} textTop 文字框顶部 y
+ * @param {number} textBottom 文字框底部 y
+ * @returns {{x:number, top:number, bottom:number}|null} 光标的竖线位置
+ */
+export function caretRect(api, hdc, fonts, scale, fontSize, text, textLeft, textTop, textBottom) {
+  const font = fonts.get(Math.round(fontSize), api.FW_NORMAL, FONT_UI)
+  let width = 0
+  if (typeof text === 'string' && text !== '') {
+    const slot = api.koffi.alloc('QA_SIZE', 1)
+    const old = api.SelectObject(hdc, font)
+    try {
+      api.koffi.encode(slot, 'QA_SIZE', { cx: 0, cy: 0 })
+      api.GetTextExtentPoint32W(hdc, wideString(text), text.length, slot)
+      width = api.koffi.decode(slot, 'QA_SIZE').cx
+    } catch {
+      width = 0
+    } finally {
+      api.SelectObject(hdc, old)
+      api.koffi.free(slot)
+    }
+  }
+  const x = Math.round(textLeft + width)
+  const top = Math.round(textTop + Math.round(fontSize * 0.18))
+  const bottom = Math.round(textBottom - Math.round(fontSize * 0.18))
+  return { x, top: Math.min(top, bottom - 1), bottom }
 }
 
 /**
@@ -531,18 +630,15 @@ export function drawPanel(api, hdc, { width, height, scale, fonts, state }) {
   const geometry = panelGeometry(scale, width, height)
   const closeHover = state.hover === 'closeX'
   if (closeHover) {
-    roundRect(
-      api,
-      hdc,
-      {
-        left: geometry.closeX.left + Math.round(4 * scale),
-        top: Math.round(6 * scale),
-        right: geometry.closeX.right - Math.round(4 * scale),
-        bottom: Math.round(geometry.layout.header - 6 * scale),
-      },
-      Math.round(5 * scale),
-      THEME.hoverBg,
-    )
+    // 这块不能伸到面板的右上角圆角里，否则会盖住圆角。
+    // 面板圆角半径是 10*scale，所以右边界留 14*scale。
+    const closeHoverRect = {
+      left: geometry.closeX.left + Math.round(4 * scale),
+      top: Math.round(6 * scale),
+      right: width - Math.round(14 * scale),
+      bottom: Math.round(geometry.layout.header - 6 * scale),
+    }
+    fillRound(api, hdc, closeHoverRect, Math.round(5 * scale), THEME.hoverBg)
   }
   drawText(
     api,
@@ -562,7 +658,9 @@ export function drawPanel(api, hdc, { width, height, scale, fonts, state }) {
     right: width - layout.pad,
     bottom: selectionTop + Math.round(8 * scale) + layout.selectionHeight,
   }
-  roundRect(api, hdc, selectionRect, Math.round(6 * scale), THEME.selectionBg, THEME.borderDim)
+  const selectionRadius = Math.round(6 * scale)
+  // 直接用圆角路径铺底 + 描边：角上本来就是面板底色，形状自然对。
+  fillRound(api, hdc, selectionRect, selectionRadius, THEME.selectionBg, THEME.borderDim)
   drawText(
     api,
     hdc,
@@ -580,12 +678,13 @@ export function drawPanel(api, hdc, { width, height, scale, fonts, state }) {
 
   // 回答正文
   const answerTop = selectionRect.bottom + layout.gap
-  const footerTop = height - layout.footer
+  // 正文区下边界：状态行上面留一点空隙。
+  const footerTop = geometry.footerTop
   const answerRect = {
     left: layout.pad,
     top: answerTop,
     right: width - layout.pad,
-    bottom: footerTop - layout.gap,
+    bottom: footerTop,
   }
   // 右侧常留一条滚动条槽位，这样出现滚动条时正文不会重新折行。
   const scrollW = Math.round(SCROLLBAR_WIDTH * scale)
@@ -665,7 +764,8 @@ export function drawPanel(api, hdc, { width, height, scale, fonts, state }) {
       bottom: thumbTop + thumbHeight,
     }
     fill(api, hdc, { left: track.left, top: track.top, right: track.right, bottom: track.bottom }, THEME.scrollTrack)
-    roundRect(api, hdc, thumb, Math.round(thumbWidth(scale) / 2), THEME.scrollThumb)
+    // thumb 是一个小胶囊：圆角路径直接铺满。
+    fillRound(api, hdc, thumb, Math.round(thumbWidth(scale) / 2), THEME.scrollThumb)
   }
   if (state.flow === undefined) state.flow = {}
   state.flow.totalHeight = flow.totalHeight
@@ -680,37 +780,103 @@ export function drawPanel(api, hdc, { width, height, scale, fonts, state }) {
       hdc,
       fonts.get(Math.round(11 * scale), api.FW_NORMAL, FONT_UI),
       state.status,
-      { left: answerRect.left, top: footerTop - layout.footer, right: answerRect.right, bottom: footerTop },
+      geometry.status,
       state.error === true ? THEME.error : THEME.muted,
-      api.DT_LEFT | api.DT_SINGLELINE | api.DT_END_ELLIPSIS | api.DT_NOPREFIX,
+      api.DT_LEFT | api.DT_VCENTER | api.DT_SINGLELINE | api.DT_END_ELLIPSIS | api.DT_NOPREFIX,
     )
   }
 
-  // 底部输入条：悬停时底色与描边一起提亮
-  const inputHover = state.hover === 'input'
-  roundRect(
+  // 追问区（composer）容器：
+  // 输入框和四个按钮都落在这一块里，所以先画底，再画框里的控件。
+  // 容器本身带一层底色 + 描边，让这一块从答案区里「浮」出来。
+  const composerFocused = state.inputFocused === true
+  const composerRadius = Math.round(10 * scale)
+  // 容器：一层底色 + 一圈描边，让这一块从答案区里「浮」出来。
+  // 用圆角路径一次画完（GDI+ 的 FillPath 会把圆角外的角留成背景色）。
+  fillRound(
     api,
     hdc,
-    geometry.input,
-    Math.round(6 * scale),
-    inputHover ? THEME.hoverBg : THEME.inputBg,
-    inputHover ? THEME.hoverBorder : THEME.borderDim,
+    geometry.composer,
+    composerRadius,
+    THEME.composerBg,
+    composerFocused ? THEME.focusBorder : THEME.composerBorder,
   )
-  const placeholder = state.input ?? ''
+  // 左侧一条竖条 = 「这里是对话输入区」的标识。
+  // 聚焦时变蓝，像在提示光标落在这一块。
+  const accentRect = {
+    left: geometry.composer.left + Math.round(4 * scale),
+    top: geometry.composer.top + Math.round(8 * scale),
+    right: geometry.composer.left + Math.round(6 * scale),
+    bottom: geometry.composer.bottom - Math.round(8 * scale),
+  }
+  fill(api, hdc, accentRect, composerFocused ? THEME.composerAccent : THEME.composerBorder)
+  // 「追问」标签：这块区域要明确读成「输入区」，不是装饰。
   drawText(
     api,
     hdc,
-    fonts.get(Math.round(13 * scale), api.FW_NORMAL, FONT_UI),
-    placeholder === '' ? '追问…' : placeholder,
-    {
-      left: geometry.input.left + Math.round(8 * scale),
-      top: geometry.input.top,
-      right: geometry.input.right - Math.round(8 * scale),
-      bottom: geometry.input.bottom - 1,
-    },
-    placeholder === '' ? (inputHover ? THEME.text : THEME.muted) : THEME.text,
+    fonts.get(Math.round(12 * scale), composerFocused ? api.FW_BOLD : api.FW_NORMAL, FONT_UI),
+    '追问',
+    geometry.composerLabel,
+    composerFocused ? THEME.composerAccent : THEME.muted,
     api.DT_LEFT | api.DT_VCENTER | api.DT_SINGLELINE | api.DT_NOPREFIX,
   )
+
+  // 底部输入条（追问框）：
+  //  - 悬停：描边提亮（THEME.hoverBorder）
+  //  - 聚焦：描边用主题蓝（THEME.focusBorder），底色更亮，并画一根 I 型光标
+  // 聚焦态必须明显区别于悬停态：悬停只是「鼠标在这儿」，聚焦是「这里在收字」。
+  const inputHover = state.hover === 'input'
+  const inputFocused = state.inputFocused === true
+  const inputFontSize = Math.round(13 * scale)
+  const inputPadding = Math.round(9 * scale)
+  const inputRadius = Math.round(6 * scale)
+  fillRound(
+    api,
+    hdc,
+    geometry.input,
+    inputRadius,
+    inputFocused ? THEME.inputFocusBg : inputHover ? THEME.hoverBg : THEME.inputBg,
+    inputFocused ? THEME.focusBorder : inputHover ? THEME.hoverBorder : THEME.borderDim,
+  )
+  const placeholder = state.input ?? ''
+  const inputTextLeft = geometry.input.left + inputPadding
+  const inputTextRight = geometry.input.right - inputPadding
+  drawText(
+    api,
+    hdc,
+    fonts.get(inputFontSize, api.FW_NORMAL, FONT_UI),
+    placeholder === '' ? '追问…' : placeholder,
+    {
+      left: inputTextLeft,
+      top: geometry.input.top,
+      right: inputTextRight,
+      bottom: geometry.input.bottom - 1,
+    },
+    placeholder === '' ? (inputHover || inputFocused ? THEME.text : THEME.muted) : THEME.text,
+    api.DT_LEFT | api.DT_VCENTER | api.DT_SINGLELINE | api.DT_NOPREFIX,
+  )
+  // I 型光标：只在真的拿到焦点时画（悬停不画，避免误以为已经能打字）。
+  if (inputFocused) {
+    const caret = caretRect(
+      api,
+      hdc,
+      fonts,
+      scale,
+      inputFontSize,
+      placeholder,
+      inputTextLeft,
+      geometry.input.top,
+      geometry.input.bottom - 1,
+    )
+    if (caret !== null) {
+      const pen = api.CreatePen(0 /* PS_SOLID */, Math.max(1, Math.round(scale)), THEME.text)
+      const oldPen = api.SelectObject(hdc, pen)
+      api.MoveToEx(hdc, caret.x, caret.top, null)
+      api.LineTo(hdc, caret.x, caret.bottom)
+      api.SelectObject(hdc, oldPen)
+      api.DeleteObject(pen)
+    }
+  }
 
   // 底部按钮：黑底、白字、浅灰圆角描边；悬停时底色变浅、描边与文字提亮
   for (const button of geometry.buttons) {
@@ -718,11 +884,12 @@ export function drawPanel(api, hdc, { width, height, scale, fonts, state }) {
     // 「保留」是个开关：已保留时用高亮态显示，标题也换成「已保留」。
     const active = button.id === 'keep' && state.keep === true
     const label = active && hovered ? '保留中' : active ? '已保留' : button.label
-    roundRect(
+    const buttonRadius = Math.round(6 * scale)
+    fillRound(
       api,
       hdc,
       button.rect,
-      Math.round(6 * scale),
+      buttonRadius,
       hovered || active ? THEME.hoverBg : THEME.bg,
       hovered || active ? THEME.keepBorder : THEME.borderDim,
     )

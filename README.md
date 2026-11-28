@@ -1,28 +1,106 @@
 # dsh-quick-ask
 
 在任意 Windows 应用里选中文字 → 浮出一条极简工具条 → 点「发给 Agent」→
-小窗口里流式显示 DSH 的回答。
+小窗口里流式显示 DSH 的回答，可以继续追问。
 
-> 状态：设计阶段（尚未安装到 profile）。
+当前版本：**0.3.1**
+
+## 状态
+
+- 已装进 desktop profile（`link:` 方式安装，仓库即运行代码）。
+- 仅支持 **Windows**（整套实现是 Win32）。
+- 改完代码要在插件页把 `dsh-quick-ask` **关掉再打开**才生效（HMR root 为空，存文件不会热载）。
 
 ## 目标
 
 1. **系统级划词**：在任意前台应用（浏览器、PDF 阅读器、记事本、IDE、Office）
    里拖选文字，工具条出现在选区附近。
-2. **一个动作**：工具条上只有「发给 Agent」（可再加「复制」），不做搜索/翻译。
+2. **一个动作**：工具条上只有「发给 Agent」，不做搜索/翻译。
 3. **独立小窗**：点击后弹出置顶小窗，选中文字作为问题发给 Agent，
-   回答**流式**渲染在窗内；小窗可放大、可复制、可关闭。
+   回答**流式**渲染在窗内；小窗可放大、可复制、可关闭、可继续追问。
 4. **简洁**：不做悬浮球、不做语音、不做截图、不做多轨 Agent。
 
-## 参考来源
+## 已实现
 
-- [`mini-yifan/dsh-orb-cordis`](https://github.com/mini-yifan/dsh-orb-cordis)
-  —— 划词交互规格（`docs/11-selection.md`）与「发给 AI」的语义参考。
-  本插件**不**采用它的悬浮球界面与 Computer Use 权限模型。
-- [`yjh248619/dsh-select-assist-plus`](https://github.com/yjh248619/dsh-select-assist-plus)
-  —— MIT，Windows 划词伴生进程（koffi + 原生 Win32 分层窗口）参考实现。
-- [`EdwinZhanCN/obsidian-icap-agent`](https://github.com/EdwinZhanCN/obsidian-icap-agent)
-  —— 「选中→就地解释→留在笔记」的交互参考；本插件只取其交互思路。
+| 能力 | 说明 |
+|---|---|
+| 划词手势 | 拖动 ≥5px，或双击 |
+| 工具条 | 胶囊按钮「发给 Agent」，点外面/按键/切窗口/超时自动收起 |
+| 取词 | UI Automation 读选区；失败时用剪贴板 Ctrl+C 兜底 |
+| 窗口 | 分层窗口（`WS_EX_LAYERED` + 32bpp ARGB DIB + `UpdateLayeredWindow`）+ 4×4 超采样圆角遮罩 + GDI+ 抗锯齿 + 预乘 alpha |
+| 面板交互 | 拖动、八向缩放、滚动条、滚轮、悬停反馈、手型光标 |
+| 追问 | 底部「追问」对话框（独立容器 + 标签 + 聚焦高亮）+ 输入框（`WM_CHAR` 取字符）+ 流式作答 |
+| 输入反馈 | 悬停变 I 型光标；点击后蓝框高亮 + 文字末尾浮动 I 型光标，失去焦点自动熄灭 |
+| Markdown | 标题 / 列表 / 任务列表 / 引用 / 代码块 / 表格 / 行内样式；LaTeX 只做 Unicode 近似替换 |
+| 底部按钮 | 复制 / 保留 / 放大 / 关闭 |
+| 「保留」 | 不 dispose、不删会话文件，所以会话留在侧栏里可见 |
+| 维护通道 | 伴生进程通过 `%TEMP%` 触发文件把维护指令转给宿主（开发用） |
+
+### 追问区怎么画的
+
+面板底部是一条**独立容器**（圆角 + 描边 + 左侧竖条 + 「追问」标签），
+里面左边是输入框，右边是四个按钮。聚焦时容器描边、竖条、标签一起变蓝，
+输入框底色提亮并画一根 I 型光标。
+
+> **踩过的坑**：分层窗口只有**一层** alpha。给内部自绘块「挖洞」并不会让
+> 面板底色透上来，只会让**背后的应用**透上来（实测 Notion 的文字直接穿帮）。
+> 正确做法是：alpha 只由外框圆角遮罩决定，内部的块用 GDI+ 圆角路径直接铺，
+> 并且**保证它们不碰到面板四角的圆角**（所以容器离面板边缘有 12px）。
+> 另外 `roundRect(api, hdc, rect, radius, fillColor, borderColor)` 的第 5 个
+> 参数是**填充色**——把描边色传到那个位置会直接把整块涂成描边色。
+
+### 明确推迟
+
+Notion 一键入库、真正的公式排版（MathJax 级）、macOS。
+
+## 安装
+
+```powershell
+# 以 link: 方式装进 profile
+pnpm add --link "C:\path\to\dsh-quick-ask"
+```
+
+装进 `C:\Users\<user>\.dsh\profiles\desktop`。
+
+> **插件是 `link:` 装的，工作树就是正在跑的代码。** 工作树一坏插件就坏，
+> 所以改动要及时提交。
+
+## 目录
+
+```
+index.js            Host 插件：socket 服务、agent 会话、流式回传、维护通道
+companion/main.mjs  伴生进程主逻辑（划词、工具条、回答面板）
+companion/win32.mjs      koffi 绑定层
+companion/window.mjs     原生窗口与消息循环
+companion/paint.mjs      绘制层（主题、工具条、面板）
+companion/markdown.mjs   轻量 Markdown → 行 + 样式
+companion/gesture.mjs    划词手势识别
+companion/selection.mjs  UIA / 剪贴板取词
+companion/gdiplus.mjs    GDI+ 抗锯齿圆角
+companion/devhost.mjs    独立测试台（假宿主）
+locale/             meta.title / meta.description
+docs/DESIGN.md      详细设计（关键决策与踩过的坑）
+tools/              开发工具（asar 读取、截图、token 统计），不进发布包
+```
+
+## 开发
+
+```powershell
+# 独立测试台：不起 DSH也能看到界面
+tools\run-dev.cmd
+
+# 读 DSH 的 app.asar（宿主插件的实现在 asar 里）
+tools\node.cmd tools\asar-list.mjs
+tools\node.cmd tools\asar-grep.mjs dsh-command-compact
+tools\node.cmd tools\asar-cat.mjs <path-in-asar>
+```
+
+日志：
+
+- 宿主侧：`%TEMP%\dsh-quick-ask-host.log`
+- 伴生进程：`%TEMP%\dsh-quick-ask-companion.log`
+
+两边的每行都带 `[dsh-quick-ask@0.3.1]` 这样的版本标记，便于确认跑的是哪一版。
 
 ## DSH 侧实现要点（已核实，DSH 0.2.2-rc.5）
 
@@ -34,14 +112,28 @@
   `start` / `chunk`（`frame.chunk`） / `end` 三种。
 - 轮次结束：`agent/status` 回到 `idle`，或 `agent.whenIdle()`。
 
-## 目录
+## 已知限制
 
-```
-lib/index.js        Host 插件：伴生进程管理、agent 会话、流式回传
-lib/companion/      伴生进程（Node）：划词检测、工具条、回答窗口
-locale/             meta.title / meta.description
-docs/DESIGN.md      详细设计
-```
+- **目标应用必须是前台窗口**：UIA 读的是 focused element，后台窗口里的选区读不到。
+- **UIA 读不全**：Chromium 一类应用有时只返回部分选区。
+- **管理员权限的应用读不到**：非提权进程对提权窗口没有 UIA 访问权。
+- **剪贴板兜底会短暂占用剪贴板**：只在 UIA 失败时触发。
+- **公式不排版**：只做行级 Markdown，`$...$` 会显示成源码。
+- **原生 `/compact` 在本 profile 被禁用**：billion-context 的 gate 把
+  `dsh-command-compact` / `dsh-compaction-basic` 置为 `disabled:true`，
+  实际的上下文压缩由 billion-context 的 compress 工具完成。
+  compaction 服务住在 agent preset 的隔离作用域（`isolate: { compaction: true }`）里，
+  宿主层 `ctx.get('compaction')` 与 `agent.ctx.get('compaction')` 都是 `undefined`。
+
+## 参考来源
+
+- [`mini-yifan/dsh-orb-cordis`](https://github.com/mini-yifan/dsh-orb-cordis)
+  —— 划词交互规格（`docs/11-selection.md`）与「发给 AI」的语义参考。
+  本插件**不**采用它的悬浮球界面与 Computer Use 权限模型。
+- [`yjh248619/dsh-select-assist-plus`](https://github.com/yjh248619/dsh-select-assist-plus)
+  —— MIT，Windows 划词伴生进程（koffi + 原生 Win32 分层窗口）参考实现。
+- [`EdwinZhanCN/obsidian-icap-agent`](https://github.com/EdwinZhanCN/obsidian-icap-agent)
+  —— 「选中→就地解释→留在笔记」的交互参考；本插件只取其交互思路。
 
 ## 许可
 

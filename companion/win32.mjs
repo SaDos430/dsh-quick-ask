@@ -177,6 +177,8 @@ export function createApi() {
     WM_MOUSEWHEEL: 0x020A,
     WM_KEYDOWN: 0x0100,
     WM_CHAR: 0x0102,
+    /** 窗口失去键盘焦点：追问框的光标要跟着灭掉。 */
+    WM_KILLFOCUS: 0x0008,
     WM_TIMER: 0x0113,
     WM_QUIT: 0x0012,
     HTCLIENT: 1,

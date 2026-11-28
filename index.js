@@ -23,6 +23,24 @@ import path from 'node:path'
 const PLUGIN_ID = 'dsh-quick-ask'
 const COMPANION_ENTRY = fileURLToPath(new URL('./companion/main.mjs', import.meta.url))
 
+/**
+ * 插件版本号。
+ *
+ * 从 package.json 读，而不是写死一份常量——写死的话迟早会忘了同步，
+ * 插件页和日志里显示的版本就会跟实际代码对不上（曾经就在 0.1.0 停了很久）。
+ */
+const PLUGIN_VERSION = readVersion()
+
+function readVersion() {
+  try {
+    const pkgPath = fileURLToPath(new URL('./package.json', import.meta.url))
+    const pkg = JSON.parse(fs.readFileSync(pkgPath, 'utf8'))
+    return typeof pkg.version === 'string' && pkg.version !== '' ? pkg.version : 'unknown'
+  } catch {
+    return 'unknown'
+  }
+}
+
 /** 伴生进程连上来后，第一条消息必须是 hello。 */
 const HELLO_TIMEOUT_MS = 10_000
 
@@ -55,14 +73,14 @@ export function apply(ctx, config = {}) {
     const sessions = new Map()
 
     const log = (message, ...rest) => {
-      const line = `[${PLUGIN_ID}] ${message}${rest.length > 0 ? ' ' + rest.map(String).join(' ') : ''}`
+      const line = `[${PLUGIN_ID}@${PLUGIN_VERSION}] ${message}${rest.length > 0 ? ' ' + rest.map(String).join(' ') : ''}`
       appendHostLog(line)
       const logger = ctx.logger
       if (logger && typeof logger.info === 'function') logger.info(line)
       else console.log(line)
     }
     const warn = (message, ...rest) => {
-      const line = `[${PLUGIN_ID}] ${message}${rest.length > 0 ? ' ' + rest.map(String).join(' ') : ''}`
+      const line = `[${PLUGIN_ID}@${PLUGIN_VERSION}] ${message}${rest.length > 0 ? ' ' + rest.map(String).join(' ') : ''}`
       appendHostLog(`WARN ${line}`)
       const logger = ctx.logger
       if (logger && typeof logger.warn === 'function') logger.warn(line, ...rest)
@@ -146,6 +164,8 @@ export function apply(ctx, config = {}) {
         DSH_QA_TOKEN: token,
         // 伴生进程需要 koffi（native FFI）。它不在插件依赖里，而是从 DSH 安装目录借。
         DSH_QA_HOST_ENTRY: process.argv[1] ?? '',
+        // 版本号也传给伴生进程：它的日志行也能标出跑的是哪一版。
+        DSH_QA_VERSION: PLUGIN_VERSION,
       },
       stdio: ['ignore', 'pipe', 'pipe'],
       windowsHide: true,

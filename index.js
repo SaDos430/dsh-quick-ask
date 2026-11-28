@@ -353,7 +353,7 @@ export function apply(ctx, config = {}) {
         meta: { cwd },
         ...agentOptions === undefined ? {} : { agentOptions },
       })
-      sessions.set(sessionId, { handle, agent: handle.agent, keep: true })
+      sessions.set(sessionId, { handle, agent: handle.agent, keep: true, followups: 0 })
       // 挂到 cwd 对应的工作区：不然它和划词会话一样落在「未分组」。
       const where = await attachToWorkspace(cwd, sessionId)
       log(`handoff session ${sessionId}: ${where}`)
@@ -493,6 +493,8 @@ export function apply(ctx, config = {}) {
     async function runTurn(requestId, text, question, reuseSessionId, socket) {
       let entry = reuseSessionId === '' ? undefined : sessions.get(reuseSessionId)
       let sessionId
+      /** 这是本次会话的第几次提问（1 = 首问，2+ = 追问）。 */
+      let followupIndex = 0
 
       if (entry === undefined) {
         sessionId = `session-${randomUUID()}`
@@ -503,11 +505,14 @@ export function apply(ctx, config = {}) {
           meta: { cwd },
           ...agentOptions === undefined ? {} : { agentOptions },
         })
-        entry = { handle, agent: handle.agent }
+        entry = { handle, agent: handle.agent, followups: 0 }
         sessions.set(sessionId, entry)
         await ensureUngrouped(ctx, sessionId)
       } else {
         sessionId = reuseSessionId
+        // 追问：把计数加一，用来在对话历史里标「追问 2」「追问 3」。
+        entry.followups = (entry.followups ?? 0) + 1
+        followupIndex = entry.followups
       }
 
       const agent = entry.agent
@@ -600,7 +605,7 @@ export function apply(ctx, config = {}) {
 
       turns.set(requestId, { socket, dispose })
 
-      agent.followup(createUserMessage(buildPrompt(text, question)))
+      agent.followup(createUserMessage(buildPrompt(text, question, followupIndex > 0, followupIndex)))
 
       // 等整轮真正结束：agent 回到 idle。
       void finishWhenIdle()
@@ -704,12 +709,31 @@ function lastAssistantText(agent, fromSeq, fromMessageIndex) {
   }
 }
 
-/** 拼这一轮的提示词：选区是主体，问题是可选的补充要求。 */function buildPrompt(selection, question) {
+/**
+ * 拼这一轮的提示词：选区是主体，问题是可选的补充要求。
+ *
+ * `followup` 为 true 表示这是**追问**（同一会话里的第二问、第三问）。
+ * 追问的提示词带一个显眼的 `<followup>` 标记和「追问 N」标题，
+ * 这样在 DSH 的对话历史里能一眼分清：
+ *   - 第一次划词的提问
+ *   - 之后的每一条追问
+ *   - 以及它们各自的回答
+ */
+function buildPrompt(selection, question, followup = false, followupIndex = 0) {
   const ask = question.trim()
-  const head = ask === ''
-    ? '用户刚刚选中了下面这段文字。请解释它的含义：如果是一个术语、缩写、公式或代码，请说明它是什么、在什么场景下用、以及容易混淆的地方。'
-    : `用户刚刚选中了下面这段文字，并提出了这个问题。请结合选区内容回答。\n\n问题：${ask}`
-  return `${head}\n\n<selection>\n${selection}\n</selection>`
+  if (followup) {
+    const label = followupIndex > 1 ? `追问 ${followupIndex}` : '追问'
+    const head =
+      ask === ''
+        ? `用户在同一段选区上继续${followupIndex > 1 ? `发出了第 ${followupIndex} 次` : ''}追问，没有附加问题。请在上一轮回答的基础上继续补充说明。`
+        : `用户在同一段选区上继续${followupIndex > 1 ? `发出了第 ${followupIndex} 次` : ''}追问。请结合选区内容与之前的对话回答。\n\n追问：${ask}`
+    return `## ${label}\n\n${head}\n\n<selection>\n${selection}\n</selection>`
+  }
+  const head =
+    ask === ''
+      ? '用户刚刚选中了下面这段文字。请解释它的含义：如果是一个术语、缩写、公式或代码，请说明它是什么、在什么场景下用、以及容易混淆的地方。'
+      : `用户刚刚选中了下面这段文字，并提出了这个问题。请结合选区内容回答。\n\n问题：${ask}`
+  return `## 提问\n\n${head}\n\n<selection>\n${selection}\n</selection>`
 }
 
 /**

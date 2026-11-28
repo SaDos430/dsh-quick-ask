@@ -153,7 +153,16 @@ function applyResize(point) {
 /** 回答窗口的状态。 */
 const panel = {
   visible: false,
-  answer: '',
+  /**
+   * 对话回合列表。每一项是 `{ kind, text }`：
+   *   - `kind: 'answer'`  → 一次回答（首问的回答、追问的回答）
+   *   - `kind: 'question'` → 一次追问（用户自己打的那句话）
+   *
+   * 为什么不用一个扁平字符串：追问的回答直接拼在后面的话，
+   * 面板上根本分不清「一开始的回答」和「追问的回答」，
+   * 对话历史里也是一团。这里保留成列表，每一项单独渲染成一个对话框。
+   */
+  turns: [],
   selection: '',
   sessionId: '',
   requestId: '',
@@ -176,6 +185,23 @@ const panel = {
   /** 这次查询是否要被保留（不随面板关闭而删除）。 */
   keep: false,
 }
+
+/** 当前正在流入正文的那个回答回合（没有则为 undefined）。 */
+function currentAnswerTurn() {
+  for (let i = panel.turns.length - 1; i >= 0; i--) {
+    if (panel.turns[i].kind === 'answer') return panel.turns[i]
+  }
+  return undefined
+}
+
+/** 面板里所有回答回合拼起来的纯文本（复制按钮用）。 */
+function answerPlainText() {
+  return panel.turns
+    .filter((turn) => turn.kind === 'answer')
+    .map((turn) => turn.text)
+    .join('\n\n')
+}
+
 
 let socket = null
 let socketReady = false
@@ -279,9 +305,9 @@ function dispatchHostMessage(message) {
       break
     case 'answer-start': {
       // 追问复用同一条会话：答案追加在后面，不清空。
-      const sameSession = message.sessionId === panel.sessionId && panel.answer !== ''
+      const sameSession = message.sessionId === panel.sessionId && panel.turns.length > 0
       if (!sameSession) {
-        panel.answer = ''
+        panel.turns = []
         panel.scroll = 0
       }
       panel.sessionId = message.sessionId ?? ''
@@ -289,17 +315,21 @@ function dispatchHostMessage(message) {
       panel.status = '正在思考…'
       panel.error = false
       panel.visible = true
+      // 开一个新的「回答」回合，正文往它里面流。
+      panel.turns.push({ kind: 'answer', text: '' })
       showPanel()
       break
     }
-    case 'delta':
-      panel.answer += message.text ?? ''
+    case 'delta': {
+      const turn = currentAnswerTurn()
+      if (turn !== undefined) turn.text += message.text ?? ''
       panel.status = '正在思考…'
       answerWindow?.repaint()
       break
+    }
+
     case 'done':
       panel.status = ''
-      panel.answer += ''
       answerWindow?.repaint()
       break
     case 'error':
@@ -793,7 +823,7 @@ function copyAnswer() {
     }
     try {
       api.EmptyClipboard()
-      const payload = Buffer.from(`${panel.answer}\0`, 'utf16le')
+      const payload = Buffer.from(`${answerPlainText()}\0`, 'utf16le')
       const handle = api.GlobalAlloc(api.GMEM_MOVEABLE, payload.length)
       if (handle === null || handle === undefined) throw new Error('GlobalAlloc failed')
       const locked = api.GlobalLock(handle)
@@ -865,7 +895,7 @@ function onSendToAgent() {
   // 追问框是上一次面板的残留，新查询不该带着它。
   panel.input = ''
   panel.inputFocused = false
-  panel.answer = ''
+  panel.turns = []
   panel.status = '正在思考…'
   panel.error = false
   panel.scroll = 0
@@ -878,6 +908,10 @@ function submitFollowup() {
   const question = panel.input.trim()
   if (question === '') return
   panel.input = ''
+  // 立刻把这条追问记进对话里：不等回答回来，面板上就该能看到「我问了什么」。
+  // 后面宿主回的 answer-start 会再追加一个回答回合。
+  panel.turns.push({ kind: 'question', text: question })
+  panel.status = '正在思考…'
   send({
     type: 'ask',
     requestId: `${Date.now()}-${Math.random().toString(36).slice(2, 8)}`,
@@ -921,6 +955,9 @@ connect()
  *
  * 另外设 DSH_QA_SELFTEST_FOCUS=1 会在面板弹出后再点一下追问框，
  * 用来检查聚焦态（蓝框 + I 型光标）。
+ *
+ * DSH_QA_SELFTEST_FOLLOWUP=1 会再自动追问一次，
+ * 用来检查「首问回答 / 我的追问 / 追问的回答」三个对话框是否分得开。
  */
 if (process.env.DSH_QA_SELFTEST !== undefined) {
   setTimeout(() => {
@@ -935,6 +972,13 @@ if (process.env.DSH_QA_SELFTEST !== undefined) {
       answerWindow.repaint()
       log('selftest: input focused')
     }, 6000)
+  }
+  if (process.env.DSH_QA_SELFTEST_FOLLOWUP !== undefined) {
+    setTimeout(() => {
+      panel.input = '那它和线动量守恒有什么区别？'
+      submitFollowup()
+      log('selftest: followup submitted')
+    }, 9000)
   }
 }
 

@@ -35,6 +35,18 @@ export const THEME = {
   composerBorder: rgb(0x5a, 0x5a, 0x5a),
   composerAccent: rgb(0x4f, 0x9c, 0xff),
   codeBg: rgb(0x16, 0x16, 0x16),
+  // 对话回合的对话框底色：
+  //  - 回答用略亮一点的深灰 + 白标签，一眼看出是「AI 说的」；
+  //  - 追问用带一点蓝的深色 + 蓝标签，一眼看出是「我问的」。
+  turnAnswerBg: rgb(0x13, 0x13, 0x13),
+  turnAnswerBorder: rgb(0x3c, 0x3c, 0x3c),
+  turnAnswerLabel: rgb(0xd8, 0xd8, 0xd8),
+  turnQuestionBg: rgb(0x10, 0x14, 0x1c),
+  turnQuestionBorder: rgb(0x33, 0x4d, 0x70),
+  turnQuestionLabel: rgb(0x7a, 0xb4, 0xf0),
+  // 回合标题左边那一小段色条：回答是灰的，追问是蓝的。
+  turnAnswerAccent: rgb(0x8a, 0x8a, 0x8a),
+  turnQuestionAccent: rgb(0x4f, 0x9c, 0xff),
   // 悬停反馈：底色微微变浅、描边提亮。
   hoverBg: rgb(0x22, 0x22, 0x22),
   hoverBorder: rgb(0xb4, 0xb4, 0xb4),
@@ -474,12 +486,21 @@ export function caretRect(api, hdc, fonts, scale, fontSize, text, textLeft, text
 }
 
 /**
- * 计算回答正文区的排版：把每一行拆成内联片段，再按**字符宽度**折行。
+ * 计算一个回合（回答或追问）的排版。
  *
+ * 每一回合是一个独立的「对话框」：上面一条标题（色条 + 标签），
+ * 下面一块正文。正文仍然走 Markdown 渲染 + 按字符宽度折行。
+ *
+ * @param {{api:any, hdc:any, fonts:any}} ctx
+ * @param {number} scale
+ * @param {number} areaWidth 正文可用宽度（物理像素）
+ * @param {'answer'|'question'} kind
+ * @param {string} text 正文
  * @returns {{ lines: Array<any>, totalHeight: number }}
  */
-export function layoutAnswer(api, hdc, fonts, scale, text, areaWidth) {
-  const bodySize = Math.round(14 * scale)
+function layoutTurn(ctx, scale, areaWidth, kind, text) {
+  const { api, hdc, fonts } = ctx
+  const bodySize = Math.round((kind === 'question' ? 13 : 14) * scale)
   const codeSize = Math.round(13 * scale)
   const blocks = renderMarkdown(text)
   const out = []
@@ -552,6 +573,53 @@ export function layoutAnswer(api, hdc, fonts, scale, text, areaWidth) {
   }
 
   return { lines: out, totalHeight: y }
+}
+
+/**
+ * 排版整个对话（回合列表）。
+ *
+ * 返回的每一项都是一段「可绘制的内容」：
+ *   - `{ type: 'turn', kind, ... }` 一个回合（回答或追问）
+ *   - 回合之间还会插 `{ type: 'gap' }` 作为分隔
+ *
+ * @param {{api:any, hdc:any, fonts:any}} ctx
+ * @param {number} scale
+ * @param {number} areaWidth 正文可用宽度（物理像素）
+ * @param {Array<{kind:string, text:string}>} turns
+ * @returns {{ items: Array<any>, totalHeight: number }}
+ */
+export function layoutTurns(ctx, scale, areaWidth, turns) {
+  const items = []
+  let y = 0
+  const gap = Math.round(12 * scale)
+  const list = Array.isArray(turns) ? turns : []
+  for (let i = 0; i < list.length; i++) {
+    const turn = list[i]
+    const kind = turn?.kind === 'question' ? 'question' : 'answer'
+    const text = typeof turn?.text === 'string' ? turn.text : ''
+    const flow = layoutTurn(ctx, scale, areaWidth, kind, text)
+    // 标题条高度：一行小字。
+    const labelHeight = Math.round(20 * scale)
+    const bodyPad = Math.round(8 * scale)
+    const hasBody = flow.totalHeight > 0
+    const item = {
+      type: 'turn',
+      kind,
+      labelHeight,
+      // 这一回合的顶边（相对正文区顶部）。绘制时用 item.y 定位卡片。
+      y,
+      bodyTop: y + labelHeight + (hasBody ? bodyPad : 0),
+      bodyHeight: flow.totalHeight,
+      lines: flow.lines,
+    }
+    items.push(item)
+    y = item.bodyTop + flow.totalHeight
+    if (i < list.length - 1) {
+      items.push({ type: 'gap', y, height: gap })
+      y += gap
+    }
+  }
+  return { items, totalHeight: y }
 }
 
 /**
@@ -676,7 +744,7 @@ export function drawPanel(api, hdc, { width, height, scale, fonts, state }) {
     api.DT_LEFT | api.DT_WORDBREAK | api.DT_END_ELLIPSIS | api.DT_NOPREFIX,
   )
 
-  // 回答正文
+  // 对话区：把每一个回合（回答 / 追问）画成一个独立的对话框。
   const answerTop = selectionRect.bottom + layout.gap
   // 正文区下边界：状态行上面留一点空隙。
   const footerTop = geometry.footerTop
@@ -698,54 +766,111 @@ export function drawPanel(api, hdc, { width, height, scale, fonts, state }) {
 
   const saved = api.SaveDC(hdc)
   api.IntersectClipRect(hdc, answerRect.left, answerRect.top, textRight, answerRect.bottom)
-  const flow = layoutAnswer(api, hdc, fonts, scale, state.answer ?? '', textRight - answerRect.left)
+  const turnFlow = layoutTurns({ api, hdc, fonts }, scale, textRight - answerRect.left, state.turns)
   const viewHeight = Math.max(1, answerRect.bottom - answerRect.top)
-  const maxScroll = Math.max(0, flow.totalHeight - viewHeight)
+  const maxScroll = Math.max(0, turnFlow.totalHeight - viewHeight)
   const offset = Math.max(0, Math.min(state.scroll ?? 0, maxScroll))
-  for (const line of flow.lines) {
-    const y = answerRect.top + line.y - offset
-    if (y + line.height < answerRect.top || y > answerRect.bottom) continue
-    if (line.kind === 'rule') {
-      const pen = api.CreatePen(0, 1, THEME.borderDim)
-      const oldPen = api.SelectObject(hdc, pen)
-      api.MoveToEx(hdc, answerRect.left, Math.round(y), null)
-      api.LineTo(hdc, textRight, Math.round(y))
-      api.SelectObject(hdc, oldPen)
-      api.DeleteObject(pen)
-      continue
+
+  // 回答是第几次：标题上标「回答 1」「回答 2」，就更容易分清。
+  let answerIndex = 0
+
+  for (const item of turnFlow.items) {
+    if (item.type === 'gap') continue
+    const isQuestion = item.kind === 'question'
+    if (!isQuestion) answerIndex += 1
+
+    const bg = isQuestion ? THEME.turnQuestionBg : THEME.turnAnswerBg
+    const border = isQuestion ? THEME.turnQuestionBorder : THEME.turnAnswerBorder
+    const accent = isQuestion ? THEME.turnQuestionAccent : THEME.turnAnswerAccent
+    const labelColor = isQuestion ? THEME.turnQuestionLabel : THEME.turnAnswerLabel
+
+    // 卡片底：只画到这一回合内容的高度（不是整列到底），
+    // 这样「一条回答」和「下一条追问」在视觉上是两块，而不是一整条。
+    const cardTop = answerRect.top + item.y - offset
+    const cardBottom = cardTop + item.labelHeight + item.bodyHeight
+    if (cardBottom < answerRect.top || cardTop > answerRect.bottom) continue
+    const cardRect = {
+      left: answerRect.left,
+      top: Math.max(answerRect.top, cardTop),
+      right: textRight,
+      bottom: Math.min(answerRect.bottom, cardBottom),
     }
-    const color = line.quote === true ? THEME.muted : THEME.text
-    if (line.isCode === true) {
-      fill(api, hdc, {
-        left: answerRect.left + line.indent,
-        top: Math.round(y),
-        right: textRight,
-        bottom: Math.round(y + line.height),
-      }, THEME.codeBg)
+    fillRound(api, hdc, cardRect, Math.round(8 * scale), bg, border)
+
+    // 标题左侧那根小竖条：灰 = AI 说的，蓝 = 我问的。
+    const accentRect = {
+      left: cardRect.left + Math.round(6 * scale),
+      top: cardRect.top + Math.round(5 * scale),
+      right: cardRect.left + Math.round(8 * scale),
+      bottom: cardRect.top + item.labelHeight - Math.round(2 * scale),
     }
-    // 每个视觉行已经按字符宽度折好，逐段按 x 偏移画，不再依赖 DT_WORDBREAK。
-    const baseX = answerRect.left + line.indent + (line.isCode === true ? Math.round(8 * scale) : 0)
-    for (const run of line.runs) {
-      const runColor = run.link === true ? THEME.link : color
-      api.SetBkMode(hdc, api.TRANSPARENT)
-      api.SetTextColor(hdc, runColor)
-      const old = api.SelectObject(hdc, run.font)
-      try {
-        const buffer = wideString(run.text)
-        api.DrawTextW(
-          hdc,
-          buffer,
-          run.text.length,
-          {
-            left: Math.round(baseX + run.x),
-            top: Math.round(y),
-            right: Math.round(baseX + run.x + run.width + 2),
-            bottom: Math.round(y + line.height),
-          },
-          api.DT_LEFT | api.DT_SINGLELINE | api.DT_VCENTER | api.DT_NOPREFIX,
-        )
-      } finally {
-        api.SelectObject(hdc, old)
+    fill(api, hdc, accentRect, accent)
+
+    // 标题文字。
+    const labelText = isQuestion ? '我的追问' : answerIndex === 1 ? '回答' : `回答 ${answerIndex}`
+    drawText(
+      api,
+      hdc,
+      fonts.get(Math.round(11 * scale), api.FW_BOLD, FONT_UI),
+      labelText,
+      {
+        left: accentRect.right + Math.round(6 * scale),
+        top: cardRect.top,
+        right: cardRect.right - Math.round(6 * scale),
+        bottom: cardRect.top + item.labelHeight - Math.round(1 * scale),
+      },
+      labelColor,
+      api.DT_LEFT | api.DT_VCENTER | api.DT_SINGLELINE | api.DT_NOPREFIX,
+    )
+
+    // 正文。
+    const bodyLeft = cardRect.left + Math.round(10 * scale)
+    const bodyTop = answerRect.top + item.bodyTop - offset
+    for (const line of item.lines) {
+      const ly = bodyTop + line.y
+      if (ly + line.height < answerRect.top || ly > answerRect.bottom) continue
+      if (line.kind === 'rule') {
+        const pen = api.CreatePen(0, 1, THEME.borderDim)
+        const oldPen = api.SelectObject(hdc, pen)
+        api.MoveToEx(hdc, bodyLeft, Math.round(ly), null)
+        api.LineTo(hdc, textRight - Math.round(8 * scale), Math.round(ly))
+        api.SelectObject(hdc, oldPen)
+        api.DeleteObject(pen)
+        continue
+      }
+      const color = line.quote === true ? THEME.muted : THEME.text
+      if (line.isCode === true) {
+        fill(api, hdc, {
+          left: bodyLeft + line.indent,
+          top: Math.round(ly),
+          right: textRight - Math.round(8 * scale),
+          bottom: Math.round(ly + line.height),
+        }, THEME.codeBg)
+      }
+      // 每个视觉行已经按字符宽度折好，逐段按 x 偏移画，不再依赖 DT_WORDBREAK。
+      const baseX = bodyLeft + line.indent + (line.isCode === true ? Math.round(8 * scale) : 0)
+      for (const run of line.runs) {
+        const runColor = run.link === true ? THEME.link : color
+        api.SetBkMode(hdc, api.TRANSPARENT)
+        api.SetTextColor(hdc, runColor)
+        const old = api.SelectObject(hdc, run.font)
+        try {
+          const buffer = wideString(run.text)
+          api.DrawTextW(
+            hdc,
+            buffer,
+            run.text.length,
+            {
+              left: Math.round(baseX + run.x),
+              top: Math.round(ly),
+              right: Math.round(baseX + run.x + run.width + 2),
+              bottom: Math.round(ly + line.height),
+            },
+            api.DT_LEFT | api.DT_SINGLELINE | api.DT_VCENTER | api.DT_NOPREFIX,
+          )
+        } finally {
+          api.SelectObject(hdc, old)
+        }
       }
     }
   }
@@ -755,7 +880,7 @@ export function drawPanel(api, hdc, { width, height, scale, fonts, state }) {
   let thumb
   if (maxScroll > 0) {
     const trackHeight = track.bottom - track.top
-    const thumbHeight = Math.max(Math.round(24 * scale), Math.round((viewHeight / flow.totalHeight) * trackHeight))
+    const thumbHeight = Math.max(Math.round(24 * scale), Math.round((viewHeight / turnFlow.totalHeight) * trackHeight))
     const thumbTop = track.top + Math.round((offset / maxScroll) * (trackHeight - thumbHeight))
     thumb = {
       left: track.left + Math.round(1 * scale),
@@ -768,7 +893,7 @@ export function drawPanel(api, hdc, { width, height, scale, fonts, state }) {
     fillRound(api, hdc, thumb, Math.round(thumbWidth(scale) / 2), THEME.scrollThumb)
   }
   if (state.flow === undefined) state.flow = {}
-  state.flow.totalHeight = flow.totalHeight
+  state.flow.totalHeight = turnFlow.totalHeight
   state.flow.viewHeight = viewHeight
   state.flow.maxScroll = maxScroll
   state.flow.track = maxScroll > 0 ? track : undefined

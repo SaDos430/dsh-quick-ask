@@ -88,6 +88,7 @@ pnpm add --link "C:\path\to\dsh-quick-ask"
 
 ```
 index.js            Host 插件：socket 服务、agent 会话、流式回传、维护通道
+AGENTS.md           开发规约（硬约束、版本号与提交信息约定、踩过的坑）
 companion/main.mjs  伴生进程主逻辑（划词、工具条、回答面板）
 companion/win32.mjs      koffi 绑定层
 companion/window.mjs     原生窗口与消息循环
@@ -103,6 +104,9 @@ tools/              开发工具（asar 读取、截图、token 统计），不�
 ```
 
 ## 开发
+
+> **动手前先读 [`AGENTS.md`](AGENTS.md)。** 里面是本插件的开发规约：硬约束、
+> 版本号与提交信息的约定、环境与验证命令、几个踩过的坑。
 
 ```powershell
 # 独立测试台：不起 DSH也能看到界面

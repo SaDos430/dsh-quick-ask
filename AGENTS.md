@@ -1,0 +1,117 @@
+# dsh-quick-ask 插件开发提示
+
+> 这份文件是给**任何**接手本插件的 agent（或新会话里的自己）看的开发规约。
+> 动手改代码之前先读一遍，提交与打 tag 之前再读一遍。
+
+## 硬约束（用户定，不可自行更改）
+
+1. **安装任何插件之前先问用户。**
+2. **不要按进程名杀进程。** 要用 `CommandLine` 匹配 `devhost\.mjs|companion\\main\.mjs`：
+   ```powershell
+   Get-CimInstance Win32_Process |
+     Where-Object { $_.CommandLine -match 'devhost\.mjs|companion\\main\.mjs' } |
+     ForEach-Object { Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue }
+   ```
+3. **`.ps1` 脚本必须纯 ASCII**（PowerShell 5.1 按 ANSI 读文件，中文会乱码/报错）。
+4. **伴生进程必须以 Electron-as-node 启动**（`process.execPath` + `ELECTRON_RUN_AS_NODE=1`）。
+   原因：koffi 只存在于 DSH 安装目录的 `app.asar` 里，且是 Electron ABI（149）；
+   独立 `node.exe` 是 ABI 137，装不上。
+
+## 版本号与提交信息规约
+
+### 1. 版本号必须经用户同意
+
+**不要自行拟定版本号。** 任何一次改动完成后，先问用户要不要发布新版本，以及用哪个号：
+
+| 改动性质 | 建议的版本号形态 | 说明 |
+|---|---|---|
+| 做了新功能 / 有明显的行为变化 | `v0.X.0` | X 是下一个次版本号 |
+| 只是小幅度修改、调整、修 bug | `v0.X.Y` | Y 是下一个修订号，X 沿用当前版本 |
+
+提问时把**建议的完整版本号**写出来（例如「要不要定版本号为 v0.5.0？」），
+用户确认后才改 `package.json`、才打 tag。没得到明确同意之前，
+**不要**擅自改 `package.json` 的 `version`，也**不要**打 tag。
+
+版本号改动一旦确定，这几处要同步：
+
+- `package.json` 的 `version`
+- `README.md` 顶部的「当前版本：**x.y.z**」
+- `README.md` 里日志标记示例 `[dsh-quick-ask@x.y.z]`
+
+### 2. git 里每个版本的描述用中文
+
+**commit message 和 tag message 一律用中文。** 推荐沿用 Conventional Commits
+的英文类型前缀，但描述部分写中文：
+
+```
+feat: 把对话拆成逐回合的独立对话框
+
+fix: 修掉追问容器被涂成蓝块的问题
+chore: 加入读取 DSH asar 的开发工具
+docs: 补上分层窗口 alpha 的说明
+```
+
+tag message 同样用中文，例如：
+
+```
+git tag -a v0.4.0 -m "把对话拆成逐回合的独立对话框"
+```
+
+## 仓库事实
+
+- 仓库：`C:\Users\陈梓彬\Desktop\DSH\dsh-quick-ask`（git，`master` 分支）。
+- 安装方式：`link:` 装进 desktop profile
+  （`C:\Users\陈梓彬\.dsh\profiles\desktop`）—— **工作树就是正在跑的代码**，
+  改动要及时提交。
+- **改完代码要在插件页把 `dsh-quick-ask` 关掉再打开才生效**（HMR root 为空，
+  存文件不会热载）。
+- 插件**零运行时依赖**，且**不 import 任何 `@deepseek-ai/*`**（官方包只在 DSH
+  安装目录里可达，直接 import 会让整个 dsh 起不来）。
+
+## 环境与验证
+
+- DSH 安装目录：`D:\DSH\DeepSeek Harness.exe`，`app.asar` 在 `D:\DSH\resources\app.asar`。
+- 语法检查（需 `ELECTRON_RUN_AS_NODE=1`）：
+  ```powershell
+  $env:ELECTRON_RUN_AS_NODE='1'
+  & 'D:\DSH\DeepSeek Harness.exe' --check companion\paint.mjs
+  ```
+- 独立测试台（假宿主，不起 DSH 也能看到界面）：`tools\run-dev.cmd`。
+- 自测钩子（环境变量）：
+  - `DSH_QA_SELFTEST=1` —— 走一遍划词→提问→回答。
+  - `DSH_QA_SELFTEST_FOCUS=1` —— 面板弹出后自动聚焦追问框。
+  - `DSH_QA_SELFTEST_FOLLOWUP=1` —— 面板弹出后自动提交一次追问。
+  - `DSH_QA_LIFETIME_MS=<ms>` —— 到点自动退出。
+- 截图核对界面：`tools\screenshot.ps1 -X <x> -Y <y> -W <w> -H <h>`，
+  输出到 `%TEMP%\qa-shot.png`。
+- 读 DSH 的 app.asar：`tools\node.cmd tools\asar-list.mjs` / `asar-grep.mjs` / `asar-cat.mjs`。
+
+## 改文件时的坑
+
+- **不要用 PowerShell 的 `Get-Content` / `Set-Content` 处理本仓库的源文件。**
+  `Get-Content` 按 ANSI 读中文，会把 UTF-8 源文件读成乱码再写回去，直接毁掉文件
+  （本项目已经踩过一次，用 `git checkout -- <file>` 还原才救回来）。
+  一律用 read / write / edit 工具。
+- **不要用 `roundRect()` 的第 5 个参数传描边色。**
+  `roundRect(api, hdc, rect, radius, fillColor, borderColor)` 第 5 个是**填充色**，
+  传错会把整块涂成描边色。画「底色 + 描边」用私有 helper `fillRound()`。
+- **分层窗口只有一层 alpha。** 不要给内部自绘块挖洞（alpha=0），
+  那只会让**背后的应用**透上来。alpha 只由外框圆角遮罩 `buildRoundMask()` 决定，
+  内部块用 GDI+ 圆角路径直接铺，并且不碰到面板四角的圆角。
+- `.ps1` 文件纯 ASCII（见硬约束 3）。
+
+## 本 profile 的两个坑
+
+- **原生 `/compact` 是 no-op**：billion-context 的 gate 把 `dsh-command-compact` /
+  `dsh-compaction-basic` 置为 `disabled:true`，实际压缩由 billion-context 的
+  compress 工具完成；compaction 服务在 agent preset 的隔离作用域里，
+  `ctx.get('compaction')` 与 `agent.ctx.get('compaction')` 都是 `undefined`。
+- **维护通道是开发钩子，不是正式功能**：伴生进程读 `%TEMP%\dsh-quick-ask-ask.txt`
+  的 JSON 指令。任何本机进程都能写这个文件，所以它**必须**有 env 开关
+  （`process.env.DSH_QA_ADMIN === '1'`），并且路径要用 `os.tmpdir()` 而不是字面量
+  `%TEMP%`。
+
+## 详细文档
+
+- `README.md` —— 功能、用法、目录结构、已知限制。
+- `docs/DESIGN.md` —— 关键决策与踩过的坑（分层窗口、GDI+、UIA 取词、会话策略）。

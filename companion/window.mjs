@@ -126,7 +126,10 @@ export function createWindowKit(api) {
       (options.activatable === true
         ? api.WS_EX_TOOLWINDOW | api.WS_EX_TOPMOST
         : api.WS_EX_TOOLWINDOW | api.WS_EX_TOPMOST | api.WS_EX_NOACTIVATE) |
-        (layered ? api.WS_EX_LAYERED : 0),
+        (layered ? api.WS_EX_LAYERED : 0) |
+        // 任务栏按钮：WS_POPUP 默认不在任务栏上，加了 WS_EX_APPWINDOW 才有。
+        // 这样面板收起之后，用户还能从任务栏把它点回来。
+        (options.taskbar === true ? api.WS_EX_APPWINDOW : 0),
       wideString(className),
       null,
       api.WS_POPUP,
@@ -157,10 +160,11 @@ export function createWindowKit(api) {
 
     /** 渲染一帧并推到屏幕上（分层窗口的唯一绘制入口）。 */
     const render = (x, y) => {
+      // 最小化时不要往屏幕上推帧：UpdateLayeredWindow 会把窗口「拉回」屏幕，
+      // 那样它就永远缩不回去了。
+      if (state.minimized === true) return
       const s = ensureSurface(state.width, state.height)
       s.clear()
-      // 自绘的圆角块登记成「洞」：alpha 遮罩会在那些位置留空，
-      // 块与块之间仍是面板底色，不会有方块盖住外框圆角。
       state.onPaint({ hdc: s.hdc, width: state.width, height: state.height })
       // 标记：这次尺寸变化是我们自己造成的，不是用户拖边。
       state.applying = true
@@ -181,6 +185,8 @@ export function createWindowKit(api) {
       minWidth: options.minWidth,
       minHeight: options.minHeight,
       visible: false,
+      /** 窗口是否被最小化（收在任务栏里）。最小化时不再往屏幕上推帧。 */
+      minimized: false,
       onPaint: options.onPaint ?? (() => {}),
       onHitTest: options.onHitTest,
       onClick: options.onClick,
@@ -189,6 +195,10 @@ export function createWindowKit(api) {
       onMouseLeave: options.onMouseLeave,
       onResize: options.onResize,
       onCaptureLost: options.onCaptureLost,
+      /** 窗口被最小化（收进任务栏）。 */
+      onMinimized: options.onMinimized,
+      /** 窗口从最小化恢复。 */
+      onRestored: options.onRestored,
       /** 按当前客户区坐标决定光标（每次 WM_SETCURSOR 实时调用）。 */
       cursorFor: options.cursorFor,
       cursor: undefined,
@@ -241,6 +251,18 @@ export function createWindowKit(api) {
             return 0
           }
           case api.WM_SIZE: {
+            // 最小化 / 还原：尺寸没有意义（最小化时 lParam 的宽高是 0），
+            // 但要把状态记下来，绘制层才知道该不该继续往屏幕上推。
+            const sizeType = Number(lParam) & 0xffff
+            if (sizeType === api.SIZE_MINIMIZED) {
+              state.minimized = true
+              state.onMinimized?.()
+              return 0
+            }
+            if (sizeType === api.SIZE_RESTORED && state.minimized === true) {
+              state.minimized = false
+              state.onRestored?.()
+            }
             // 系统拖边缩放：记下新尺寸并立刻按新尺寸重绘，
             // 否则下一次 UpdateLayeredWindow 会把窗口改回旧尺寸。
             const value = Number(lParam)
@@ -255,6 +277,29 @@ export function createWindowKit(api) {
             if (state.applying !== true) state.onResize?.(width, height)
             if (layered && state.visible) render(state.x, state.y)
             return 0
+          }
+          case api.WM_SYSCOMMAND: {
+            // 最小化：交给系统处理（窗口收进任务栏）。
+            // 其余系统命令放行给 DefWindowProc。
+            const command = Number(lParam) & 0xffff
+            if (command === api.SC_MINIMIZE) {
+              state.minimized = true
+              state.onMinimized?.()
+            }
+            break
+          }
+          case api.WM_ACTIVATE: {
+            // 任务栏点回来时，系统会先发 WM_ACTIVATE。
+            // 窗口这时还处于最小化状态，要把它恢复出来，
+            // 否则窗口被激活了却还缩在任务栏里（看不见）。
+            if (state.minimized === true && (Number(wParam) & 0xffff) !== api.WA_INACTIVE) {
+              state.minimized = false
+              state.onRestored?.()
+              // 分层窗口的像素靠 UpdateLayeredWindow 推上去，
+              // 恢复后必须重新推一帧。
+              if (layered && state.visible) render(state.x, state.y)
+            }
+            break
           }
           case api.WM_GETMINMAXINFO: {
             if (state.minWidth === undefined || state.minHeight === undefined) break
@@ -384,6 +429,8 @@ export function createWindowKit(api) {
         state.x = Math.round(x)
         state.y = Math.round(y)
         state.visible = true
+        // 从最小化恢复时要把 minimized 清掉，否则之后不再推帧。
+        state.minimized = false
         if (layered) {
           // 分层窗口由 UpdateLayeredWindow 同时负责尺寸与位置。
           render(state.x, state.y)
@@ -404,6 +451,37 @@ export function createWindowKit(api) {
       hide() {
         state.visible = false
         api.ShowWindow(hwnd, api.SW_HIDE)
+      },
+      /**
+       * 收进任务栏（最小化）。
+       *
+       * 窗口还在，只是缩到任务栏上去了：内容不丢，
+       * 用户从任务栏点一下就能回来。任务栏按钮靠 WS_EX_APPWINDOW。
+       */
+      minimize() {
+        if (state.minimized === true) return
+        state.minimized = true
+        try {
+          api.ShowWindow(hwnd, api.SW_MINIMIZE)
+        } catch {
+          /* ignore */
+        }
+      },
+      /** 从任务栏恢复。 */
+      restore() {
+        state.minimized = false
+        try {
+          api.ShowWindow(hwnd, api.SW_RESTORE)
+        } catch {
+          /* ignore */
+        }
+        // 分层窗口的像素是 UpdateLayeredWindow 推上去的，
+        // 恢复之后必须重新推一帧，否则屏幕上还是空的。
+        if (layered && state.visible) render(state.x, state.y)
+      },
+      /** 当前是否收在任务栏里。 */
+      get isMinimized() {
+        return state.minimized === true
       },
       move(x, y) {
         state.x = Math.round(x)

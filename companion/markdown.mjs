@@ -152,14 +152,33 @@ export function renderMarkdown(text) {
   /** @type {Line[]} */
   const lines = []
   let inCode = false
+  /** 代码块的语言标注（```sql 里的 sql），用于在代码块上角画一个标签。 */
+  let codeLang = ''
   let orderedIndex = 0
   let pendingTable = []
+  /**
+   * 表格的第一行。
+   *
+   * Markdown 的表头是「第一行 + 紧跟其后的分隔行」这一对，
+   * 所以看到第一行时还不能确定它是表头——只有后面真的跟了分隔行，
+   * 它才是表头。这里先把它扣在这里，等分隔行来了再定性。
+   */
+  let pendingFirst = null
+  /** 这张表是不是已经见过分隔行（见过就说明第一行是表头）。 */
+  let tableHasSeparator = false
 
+  /**
+   * 收尾一张表。
+   */
   const flushTable = () => {
-    if (pendingTable.length === 0) return
+    if (pendingTable.length === 0 && pendingFirst === null) return
     const rows = pendingTable
     pendingTable = []
-    for (const cells of rows) {
+    const first = pendingFirst
+    pendingFirst = null
+    const hasSeparator = tableHasSeparator
+    tableHasSeparator = false
+    const push = (cells, isHeader) => {
       lines.push({
         kind: 'table-row',
         runs: cells.map((cell) => run(cell)),
@@ -168,29 +187,56 @@ export function renderMarkdown(text) {
         marker: '',
         mono: true,
         cells,
+        header: isHeader === true,
       })
     }
+    if (first !== null) push(first, hasSeparator)
+    for (const cells of rows) push(cells, false)
   }
-
   for (const line of raw) {
     const trimmed = line.trimEnd()
 
-    if (trimmed.trim().startsWith('```')) {
+    const fence = /^\s*```\s*([A-Za-z0-9_+#.-]*)\s*$/.exec(trimmed)
+    if (fence !== null) {
       flushTable()
-      inCode = !inCode
+      if (inCode) {
+        inCode = false
+        codeLang = ''
+      } else {
+        inCode = true
+        codeLang = fence[1] ?? ''
+      }
       continue
     }
     if (inCode) {
-      lines.push({ kind: 'code', runs: [run(trimmed)], indent: 0, level: 0, marker: '', mono: true })
+      lines.push({
+        kind: 'code',
+        runs: [run(trimmed)],
+        indent: 0,
+        level: 0,
+        marker: '',
+        mono: true,
+        lang: codeLang,
+      })
       continue
     }
 
     // 表格：连续的 | ... | 行
     if (/^\s*\|.*\|\s*$/.test(trimmed)) {
       const cells = trimmed.trim().replace(/^\||\|$/g, '').split('|').map((cell) => cell.trim())
-      // 分隔行 |---|---| 跳过
-      if (cells.every((cell) => /^:?-{2,}:?$/.test(cell) || cell === '')) continue
-      pendingTable.push(cells.map((cell) => stripMath(cell).replace(/\*\*([^*]+)\*\*/g, '$1').replace(/`([^`]+)`/g, '$1')))
+      // 分隔行 |---|---|：它证明这张表的第一行是表头。
+      if (cells.every((cell) => /^:?-{2,}:?$/.test(cell) || cell === '')) {
+        tableHasSeparator = true
+        continue
+      }
+      const cleaned = cells.map((cell) =>
+        stripMath(cell).replace(/\*\*([^*]+)\*\*/g, '$1').replace(/`([^`]+)`/g, '$1'),
+      )
+      if (pendingFirst === null && pendingTable.length === 0) {
+        pendingFirst = cleaned
+        continue
+      }
+      pendingTable.push(cleaned)
       continue
     }
     flushTable()
@@ -263,7 +309,10 @@ export function renderMarkdown(text) {
         runs: parseInline(quote[2]),
         indent: 0,
         level: 0,
-        marker: '│ ',
+        // 引用不再用「│ 」前缀文字，而是留一个标记，
+        // 由绘制层画一条竖线（和 DSH 里的引用块一个观感）。
+        marker: '',
+        quote: true,
         mono: false,
       })
       continue

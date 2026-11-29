@@ -35,6 +35,11 @@ export const THEME = {
   composerBorder: rgb(0x5a, 0x5a, 0x5a),
   composerAccent: rgb(0x4f, 0x9c, 0xff),
   codeBg: rgb(0x16, 0x16, 0x16),
+  // 表格：表头一行加深一点底色，行之间一条细横线，竖线几乎看不见——
+  // 跟 DSH 里的表格一个观感（靠横线分行，不靠网格线）。
+  tableHeaderBg: rgb(0x1e, 0x1e, 0x1e),
+  tableBorder: rgb(0x3a, 0x3a, 0x3a),
+  tableHeaderText: rgb(0xf0, 0xf0, 0xf0),
   // 对话回合的对话框底色：
   //  - 回答用略亮一点的深灰 + 白标签，一眼看出是「AI 说的」；
   //  - 追问用带一点蓝的深色 + 蓝标签，一眼看出是「我问的」。
@@ -304,6 +309,13 @@ export function layoutPanel(scale) {
       right: Math.round(34 * scale),
       bottom: header,
     },
+    // 「最小化」按钮：紧挨着右上角的 ×，靠左。
+    minimizeButton: {
+      left: 0,
+      top: 0,
+      right: Math.round(30 * scale),
+      bottom: header,
+    },
     input: {
       left: pad,
       top: 0,
@@ -369,6 +381,13 @@ export function panelGeometry(scale, width, height) {
       right: width - inset,
       bottom: layout.header,
     },
+    // 最小化按钮：× 左边那一块。
+    minimizeX: {
+      left: width - layout.closeButton.right - layout.minimizeButton.right,
+      top: 0,
+      right: width - layout.closeButton.right,
+      bottom: layout.header,
+    },
     // 追问区容器：输入框和四个按钮都落在这一块里面，
     // 外面再套一圈底色 + 描边，整块读成一个对话框。
     composer: {
@@ -410,8 +429,8 @@ function inside(rect, point) {
 }
 
 /**
- * 命中测试：返回 'closeX' | 'header' | 'copy' | 'expand' | 'close' | 'input' |
- * 'scroll-thumb' | 'scroll-track' | null。
+ * 命中测试：返回 'closeX' | 'minimizeX' | 'header' | 'copy' | 'expand' | 'close' |
+ * 'input' | 'scroll-thumb' | 'scroll-track' | null。
  *
  * @param {number} scale
  * @param {number} width
@@ -422,6 +441,7 @@ function inside(rect, point) {
 export function panelHitTest(scale, width, height, point, flow) {
   const geometry = panelGeometry(scale, width, height)
   if (inside(geometry.closeX, point)) return 'closeX'
+  if (inside(geometry.minimizeX, point)) return 'minimizeX'
   if (point.y < geometry.layout.header) return 'header'
   for (const button of geometry.buttons) {
     if (inside(button.rect, point)) return button.id
@@ -439,6 +459,7 @@ export function panelHitTest(scale, width, height, point, flow) {
 export function panelIsClickable(id) {
   return (
     id === 'closeX' ||
+    id === 'minimizeX' ||
     id === 'copy' ||
     id === 'expand' ||
     id === 'close' ||
@@ -491,6 +512,10 @@ export function caretRect(api, hdc, fonts, scale, fontSize, text, textLeft, text
  * 每一回合是一个独立的「对话框」：上面一条标题（色条 + 标签），
  * 下面一块正文。正文仍然走 Markdown 渲染 + 按字符宽度折行。
  *
+ * 表格是**整块**排版的：先量出每一列需要多宽，再按比例分给正文宽度，
+ * 然后每列单独折行、每行画一条横线。DSH 里的表格是真正的网格，
+ * 这里至少要做到「列对齐 + 表头有底色 + 行之间有分隔线」。
+ *
  * @param {{api:any, hdc:any, fonts:any}} ctx
  * @param {number} scale
  * @param {number} areaWidth 正文可用宽度（物理像素）
@@ -506,7 +531,9 @@ function layoutTurn(ctx, scale, areaWidth, kind, text) {
   const out = []
   let y = 0
 
-  for (const block of blocks) {
+  for (let index = 0; index < blocks.length; index++) {
+    const block = blocks[index]
+
     if (block.kind === 'blank') {
       y += Math.round(8 * scale)
       continue
@@ -517,12 +544,27 @@ function layoutTurn(ctx, scale, areaWidth, kind, text) {
       continue
     }
 
+    // 表格：连续的 table-row 块是一张表，整体排一次。
+    if (block.kind === 'table-row') {
+      const tableBlocks = []
+      while (index < blocks.length && blocks[index].kind === 'table-row') {
+        tableBlocks.push(blocks[index])
+        index++
+      }
+      index -= 1
+      const table = layoutTable(ctx, scale, areaWidth, tableBlocks)
+      for (const line of table.lines) {
+        out.push({ ...line, y: y + line.y })
+      }
+      y += table.height
+      continue
+    }
+
     const isCode = block.kind === 'code'
-    const isTable = block.kind === 'table-row'
     const isHeading = block.kind === 'heading' || block.kind === 'subheading'
-    let size = isCode || isTable ? codeSize : bodySize
+    let size = isCode ? codeSize : bodySize
     if (isHeading) size = Math.round((block.kind === 'heading' ? 17 : 15) * scale)
-    const family = isCode || isTable ? FONT_MONO : FONT_UI
+    const family = isCode ? FONT_MONO : FONT_UI
     const baseWeight = isHeading ? api.FW_BOLD : api.FW_NORMAL
     const lineHeight = Math.max(Math.round(size * 1.5), Math.round(size + 4 * scale))
 
@@ -564,15 +606,201 @@ function layoutTurn(ctx, scale, areaWidth, kind, text) {
         height: lineHeight,
         indent,
         runs: visual,
-        isCode: isCode || isTable,
+        isCode,
         quote: block.kind === 'quote',
       })
       y += lineHeight
     }
-    if (isCode || isTable) y += Math.round(2 * scale)
+    if (isCode) y += Math.round(2 * scale)
   }
 
   return { lines: out, totalHeight: y }
+}
+
+/**
+ * 表格排版：按列宽对齐，表头加底色，行与行之间有横线。
+ *
+ * 步骤：
+ *  1. 量出每一列在等宽字体下的最长内容宽度（自然宽度）；
+ *  2. 自然宽度总和超出可用宽度时，按比例压缩（至少给每列留一点）；
+ *  3. 每列在自己的宽度里折行，行高取该行所有列的最大值；
+ *  4. 输出「格子」而不是「行」，绘制层按格子画。
+ *
+ * @param {{api:any, hdc:any, fonts:any}} ctx
+ * @param {number} scale
+ * @param {number} areaWidth 正文可用宽度（物理像素）
+ * @param {Array<any>} rows 表格行（第一行可能是表头）
+ * @returns {{ lines: Array<any>, height: number }}
+ */
+function layoutTable(ctx, scale, areaWidth, rows) {
+  const { api, hdc, fonts } = ctx
+  const size = Math.round(12 * scale)
+  const cellPad = Math.round(6 * scale)
+  const rowGap = Math.round(4 * scale)
+  const font = fonts.get(size, api.FW_NORMAL, FONT_MONO)
+  const boldFont = fonts.get(size, api.FW_BOLD, FONT_MONO)
+
+  const columnCount = rows.reduce((max, row) => Math.max(max, row.cells.length), 0)
+  if (columnCount === 0) return { lines: [], height: 0 }
+
+  // 自然宽度：每一列最宽的那格。
+  const natural = new Array(columnCount).fill(0)
+  for (const row of rows) {
+    for (let c = 0; c < columnCount; c++) {
+      const text = row.cells[c] ?? ''
+      if (text === '') continue
+      const width = measureTextWidth(api, hdc, row.header === true ? boldFont : font, text)
+      natural[c] = Math.max(natural[c], width)
+    }
+  }
+  // 每列至少要能放下三个字符，不然窄表会挤成一团。
+  const minWidth = Math.round(24 * scale)
+  for (let c = 0; c < columnCount; c++) natural[c] = Math.max(natural[c], minWidth)
+
+  const contentWidth = Math.max(columnCount * minWidth, areaWidth - cellPad * 2)
+  let total = natural.reduce((sum, width) => sum + width, 0)
+  const widths = natural.slice()
+  if (total > contentWidth) {
+    // 超宽了：按比例压缩，但每列不低于 minWidth。
+    const scaleFactor = contentWidth / total
+    let used = 0
+    for (let c = 0; c < columnCount; c++) {
+      widths[c] = Math.max(minWidth, Math.floor(natural[c] * scaleFactor))
+      used += widths[c]
+    }
+    // 压缩后可能仍然超宽（受 minWidth 限制），从最宽的那列开始削。
+    let guard = 0
+    while (used > contentWidth && guard < columnCount * 8) {
+      let widest = 0
+      for (let c = 1; c < columnCount; c++) if (widths[c] > widths[widest]) widest = c
+      if (widths[widest] <= minWidth) break
+      widths[widest] -= 1
+      used -= 1
+      guard++
+    }
+    total = used
+  }
+
+  const lines = []
+  let y = 0
+  for (const row of rows) {
+    const rowFont = row.header === true ? boldFont : font
+    const lineHeight = Math.max(Math.round(size * 1.5), Math.round(size + 4 * scale))
+    // 每一列单独折行。
+    const cellLines = []
+    let rowHeight = lineHeight
+    for (let c = 0; c < columnCount; c++) {
+      const text = row.cells[c] ?? ''
+      const pieces = text === '' ? [] : [{ text, bold: row.header === true, italic: false, code: true, strike: false, link: false }]
+      const wrapped = wrapPieces(api, hdc, fonts, pieces, {
+        size,
+        family: FONT_MONO,
+        baseWeight: row.header === true ? api.FW_BOLD : api.FW_NORMAL,
+        maxWidth: widths[c],
+        blockWeight: row.header === true ? api.FW_BOLD : api.FW_NORMAL,
+      })
+      cellLines.push(wrapped)
+      rowHeight = Math.max(rowHeight, wrapped.length * lineHeight)
+    }
+    lines.push({
+      kind: 'table-row',
+      y,
+      height: rowHeight,
+      header: row.header === true,
+      cells: cellLines,
+      widths,
+      columnCount,
+    })
+    y += rowHeight + rowGap
+  }
+  // 最后一行后面不留空隙。
+  const height = Math.max(0, y - rowGap)
+  for (const line of lines) line.y += 0
+  return { lines, height }
+}
+
+/**
+ * 画表格的一行。
+ *
+ * 表头一行铺一层更亮的底色 + 一条下边线；每一行下面一条细横线。
+ * 竖直方向不画网格线（太密，反而看不清内容）。
+ *
+ * @param {any} api
+ * @param {any} hdc
+ * @param {{line:any, left:number, top:number, right:number, scale:number}} options
+ */
+function drawTableRow(api, hdc, { line, left, top, right, scale }) {
+  const cellPad = Math.round(6 * scale)
+  const rowHeight = Math.round(line.height)
+  const topRounded = Math.round(top)
+  const bottomRounded = topRounded + rowHeight
+
+  if (line.header === true) {
+    fill(api, hdc, { left, top: topRounded, right, bottom: bottomRounded }, THEME.tableHeaderBg)
+  }
+  // 行分隔线。
+  const pen = api.CreatePen(0, 1, THEME.tableBorder)
+  const oldPen = api.SelectObject(hdc, pen)
+  api.MoveToEx(hdc, left, bottomRounded, null)
+  api.LineTo(hdc, right, bottomRounded)
+  api.SelectObject(hdc, oldPen)
+  api.DeleteObject(pen)
+
+  // 每一列的内容。
+  let x = left + cellPad
+  for (let c = 0; c < line.columnCount; c++) {
+    const width = line.widths[c] ?? 0
+    const cellLines = line.cells[c] ?? []
+    const color = line.header === true ? THEME.tableHeaderText : THEME.text
+    for (let li = 0; li < cellLines.length; li++) {
+      const visual = cellLines[li]
+      const ly = topRounded + li * Math.round((line.height) / Math.max(1, cellLines.length))
+      for (const run of visual) {
+        api.SetBkMode(hdc, api.TRANSPARENT)
+        api.SetTextColor(hdc, color)
+        const old = api.SelectObject(hdc, run.font)
+        try {
+          const buffer = wideString(run.text)
+          api.DrawTextW(
+            hdc,
+            buffer,
+            run.text.length,
+            {
+              left: Math.round(x + run.x),
+              top: Math.round(ly),
+              right: Math.round(x + run.x + run.width + 2),
+              bottom: Math.round(ly + line.height / Math.max(1, cellLines.length)),
+            },
+            api.DT_LEFT | api.DT_SINGLELINE | api.DT_VCENTER | api.DT_NOPREFIX,
+          )
+        } finally {
+          api.SelectObject(hdc, old)
+        }
+      }
+    }
+    x += width + cellPad * 2
+  }
+}
+
+/** 量一段文字的像素宽度。 */
+function measureTextWidth(api, hdc, font, text) {
+  let width = 0
+  const old = api.SelectObject(hdc, font)
+  try {
+    const slot = api.koffi.alloc('QA_SIZE', 1)
+    try {
+      api.koffi.encode(slot, 'QA_SIZE', { cx: 0, cy: 0 })
+      api.GetTextExtentPoint32W(hdc, wideString(text), text.length, slot)
+      width = api.koffi.decode(slot, 'QA_SIZE').cx
+    } finally {
+      api.koffi.free(slot)
+    }
+  } catch {
+    width = 0
+  } finally {
+    api.SelectObject(hdc, old)
+  }
+  return width
 }
 
 /**
@@ -717,6 +945,29 @@ export function drawPanel(api, hdc, { width, height, scale, fonts, state }) {
     closeHover ? THEME.hoverText : THEME.muted,
     api.DT_CENTER | api.DT_VCENTER | api.DT_SINGLELINE | api.DT_NOPREFIX,
   )
+  // 头部「最小化」：画一根短横线（—）。
+  // 作用是把面板收进任务栏，内容不丢，之后从任务栏点回来。
+  const minimizeHover = state.hover === 'minimizeX'
+  if (minimizeHover) {
+    const minimizeHoverRect = {
+      left: geometry.minimizeX.left + Math.round(4 * scale),
+      top: Math.round(6 * scale),
+      right: geometry.minimizeX.right - Math.round(4 * scale),
+      bottom: Math.round(geometry.layout.header - 6 * scale),
+    }
+    fillRound(api, hdc, minimizeHoverRect, Math.round(5 * scale), THEME.hoverBg)
+  }
+  {
+    const barWidth = Math.round(11 * scale)
+    const barThickness = Math.max(1, Math.round(1.5 * scale))
+    const centerY = Math.round(geometry.layout.header / 2)
+    const barPen = api.CreatePen(0, barThickness, minimizeHover ? THEME.hoverText : THEME.muted)
+    const oldBarPen = api.SelectObject(hdc, barPen)
+    api.MoveToEx(hdc, geometry.minimizeX.left + (geometry.minimizeX.right - geometry.minimizeX.left - barWidth) / 2, centerY, null)
+    api.LineTo(hdc, geometry.minimizeX.left + (geometry.minimizeX.right - geometry.minimizeX.left + barWidth) / 2, centerY)
+    api.SelectObject(hdc, oldBarPen)
+    api.DeleteObject(barPen)
+  }
 
   // 选区预览
   const selectionTop = layout.header
@@ -838,6 +1089,16 @@ export function drawPanel(api, hdc, { width, height, scale, fonts, state }) {
         api.DeleteObject(pen)
         continue
       }
+      if (line.kind === 'table-row') {
+        drawTableRow(api, hdc, {
+          line,
+          left: bodyLeft,
+          top: ly,
+          right: textRight - Math.round(8 * scale),
+          scale,
+        })
+        continue
+      }
       const color = line.quote === true ? THEME.muted : THEME.text
       if (line.isCode === true) {
         fill(api, hdc, {
@@ -847,8 +1108,18 @@ export function drawPanel(api, hdc, { width, height, scale, fonts, state }) {
           bottom: Math.round(ly + line.height),
         }, THEME.codeBg)
       }
+      if (line.quote === true) {
+        // 引用块：左侧一条竖线（DSH 里引用块就是一条竖线 + 略暗的文字）。
+        fill(api, hdc, {
+          left: bodyLeft + line.indent,
+          top: Math.round(ly),
+          right: bodyLeft + line.indent + Math.max(1, Math.round(2 * scale)),
+          bottom: Math.round(ly + line.height),
+        }, THEME.borderDim)
+      }
       // 每个视觉行已经按字符宽度折好，逐段按 x 偏移画，不再依赖 DT_WORDBREAK。
-      const baseX = bodyLeft + line.indent + (line.isCode === true ? Math.round(8 * scale) : 0)
+      const baseX = bodyLeft + line.indent + (line.isCode === true ? Math.round(8 * scale) : 0) +
+        (line.quote === true ? Math.round(8 * scale) : 0)
       for (const run of line.runs) {
         const runColor = run.link === true ? THEME.link : color
         api.SetBkMode(hdc, api.TRANSPARENT)

@@ -316,6 +316,13 @@ export function layoutPanel(scale) {
       right: Math.round(30 * scale),
       bottom: header,
     },
+    // 「最大化/还原」按钮：最小化按钮左边。
+    maximizeButton: {
+      left: 0,
+      top: 0,
+      right: Math.round(30 * scale),
+      bottom: header,
+    },
     input: {
       left: pad,
       top: 0,
@@ -360,10 +367,10 @@ export function panelGeometry(scale, width, height) {
 
   const buttons = []
   let x = width - pad
-  // 从右往左排：关闭 / 放大 / 保留 / 复制
+  // 从右往左排：关闭 / 保留 / 复制
+  // （「放大」不在底部了，改到右上角头部，做成常见的方框图标。）
   const order = [
     { id: 'close', label: '关闭' },
-    { id: 'expand', label: '放大' },
     { id: 'keep', label: '保留' },
     { id: 'copy', label: '复制' },
   ]
@@ -386,6 +393,13 @@ export function panelGeometry(scale, width, height) {
       left: width - layout.closeButton.right - layout.minimizeButton.right,
       top: 0,
       right: width - layout.closeButton.right,
+      bottom: layout.header,
+    },
+    // 最大化/还原按钮：再往左一块。
+    maximizeX: {
+      left: width - layout.closeButton.right - layout.minimizeButton.right - layout.maximizeButton.right,
+      top: 0,
+      right: width - layout.closeButton.right - layout.minimizeButton.right,
       bottom: layout.header,
     },
     // 追问区容器：输入框和四个按钮都落在这一块里面，
@@ -442,6 +456,7 @@ export function panelHitTest(scale, width, height, point, flow) {
   const geometry = panelGeometry(scale, width, height)
   if (inside(geometry.closeX, point)) return 'closeX'
   if (inside(geometry.minimizeX, point)) return 'minimizeX'
+  if (inside(geometry.maximizeX, point)) return 'maximizeX'
   if (point.y < geometry.layout.header) return 'header'
   for (const button of geometry.buttons) {
     if (inside(button.rect, point)) return button.id
@@ -460,8 +475,9 @@ export function panelIsClickable(id) {
   return (
     id === 'closeX' ||
     id === 'minimizeX' ||
+    id === 'maximizeX' ||
     id === 'copy' ||
-    id === 'expand' ||
+    id === 'keep' ||
     id === 'close' ||
     id === 'input' ||
     id === 'scroll-thumb' ||
@@ -967,6 +983,53 @@ export function drawPanel(api, hdc, { width, height, scale, fonts, state }) {
     api.LineTo(hdc, geometry.minimizeX.left + (geometry.minimizeX.right - geometry.minimizeX.left + barWidth) / 2, centerY)
     api.SelectObject(hdc, oldBarPen)
     api.DeleteObject(barPen)
+  }
+  // 头部「最大化/还原」：常见的方框图标（还原时是错开的两个方框）。
+  const maximizeHover = state.hover === 'maximizeX'
+  if (maximizeHover) {
+    const maximizeHoverRect = {
+      left: geometry.maximizeX.left + Math.round(4 * scale),
+      top: Math.round(6 * scale),
+      right: geometry.maximizeX.right - Math.round(4 * scale),
+      bottom: Math.round(geometry.layout.header - 6 * scale),
+    }
+    fillRound(api, hdc, maximizeHoverRect, Math.round(5 * scale), THEME.hoverBg)
+  }
+  {
+    const boxSize = Math.round(10 * scale)
+    const stroke = Math.max(1, Math.round(1.5 * scale))
+    const color = maximizeHover ? THEME.hoverText : THEME.muted
+    const cx = (geometry.maximizeX.left + geometry.maximizeX.right) / 2
+    const cy = geometry.layout.header / 2
+    const boxPen = api.CreatePen(0, stroke, color)
+    const oldBoxPen = api.SelectObject(hdc, boxPen)
+    if (state.expanded === true) {
+      // 还原：两个错开的方框，前面那个只画三条边。
+      const backLeft = Math.round(cx - boxSize / 2 + 3 * scale)
+      const backTop = Math.round(cy - boxSize / 2 - 2 * scale)
+      api.MoveToEx(hdc, backLeft, backTop, null)
+      api.LineTo(hdc, backLeft + boxSize, backTop)
+      api.LineTo(hdc, backLeft + boxSize, backTop + boxSize)
+      api.MoveToEx(hdc, backLeft, backTop + boxSize, null)
+      api.LineTo(hdc, backLeft + boxSize, backTop + boxSize)
+      const frontLeft = Math.round(cx - boxSize / 2 - 2 * scale)
+      const frontTop = Math.round(cy - boxSize / 2 + 3 * scale)
+      api.MoveToEx(hdc, frontLeft, frontTop, null)
+      api.LineTo(hdc, frontLeft + boxSize, frontTop)
+      api.LineTo(hdc, frontLeft + boxSize, frontTop + boxSize)
+      api.LineTo(hdc, frontLeft, frontTop + boxSize)
+    } else {
+      // 最大化：单个方框。
+      const left = Math.round(cx - boxSize / 2)
+      const top = Math.round(cy - boxSize / 2)
+      api.MoveToEx(hdc, left, top, null)
+      api.LineTo(hdc, left + boxSize, top)
+      api.LineTo(hdc, left + boxSize, top + boxSize)
+      api.LineTo(hdc, left, top + boxSize)
+      api.LineTo(hdc, left, top)
+    }
+    api.SelectObject(hdc, oldBoxPen)
+    api.DeleteObject(boxPen)
   }
 
   // 选区预览

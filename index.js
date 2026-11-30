@@ -230,8 +230,16 @@ export function apply(ctx, config = {}) {
      *
      * 这类操作必须由宿主来做（插件代码跑在宿主进程里才有这些服务），
      * 所以伴生进程通过文件触发器把指令送过来。
+     *
+     * 这是一个**开发钩子**，不是正式功能：伴生进程那边只有显式设了
+     * `DSH_QA_ADMIN=1` 才会发这类指令过来。宿主这一层再挡一道，
+     * 免得哪天伴生进程的开关被绕过。
      */
     async function handleAdmin(message) {
+      if (process.env.DSH_QA_ADMIN !== '1') {
+        warn('admin channel is disabled (set DSH_QA_ADMIN=1 to enable)')
+        return
+      }
       const action = typeof message.action === 'string' ? message.action : ''
       try {
         if (action === 'compact') {

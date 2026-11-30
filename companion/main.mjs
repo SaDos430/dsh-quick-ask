@@ -675,6 +675,10 @@ const answerWindow = kit.create({
       minimizePanel()
       return
     }
+    if (id === 'maximizeX') {
+      toggleExpand()
+      return
+    }
     if (id === 'header' || id === 'scroll-thumb' || id === 'scroll-track') return
     if (id === 'input') {
       panel.inputFocused = true
@@ -694,7 +698,6 @@ const answerWindow = kit.create({
     panel.inputFocused = false
     answerWindow.repaint()
     if (id === 'copy') copyAnswer()
-    else if (id === 'expand') toggleExpand()
     else if (id === 'keep') toggleKeep()
     else if (id === 'close') closePanel()
   },
@@ -1118,11 +1121,20 @@ let lastTick = Date.now()
  *  - 其他：一段划词文本，直接当成一次划词发给宿主。
  *
  * 这样在没有可靠选区的情况下也能驱动宿主做开发维护。
+ *
+ * **这是个开发钩子，不是正式功能。** 触发文件在临时目录里，
+ * 任何本机进程都能写 —— 所以 JSON 维护指令必须显式打开：
+ * 设置 `DSH_QA_ADMIN=1` 才生效。
+ * （纯文本那种「模拟一次划词」只是喂给宿主一段文字，没有副作用，
+ *  但为了口径一致，一起受这个开关控制。）
  */
 const ASK_TRIGGER = process.env.DSH_QA_TRIGGER ?? path.join(os.tmpdir(), 'dsh-quick-ask-ask.txt')
+/** 维护通道开关：只有显式设成 '1' 才接受 JSON 指令。 */
+const ADMIN_ENABLED = process.env.DSH_QA_ADMIN === '1'
 let lastTriggerCheck = 0
 
 function checkAskTrigger() {
+  if (!ADMIN_ENABLED) return
   const now = Date.now()
   if (now - lastTriggerCheck < 800) return
   lastTriggerCheck = now

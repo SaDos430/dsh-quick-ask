@@ -3,7 +3,7 @@
 在任意 Windows 应用里选中文字 → 浮出一条极简工具条 → 点「发给 Agent」→
 小窗口里流式显示 DSH 的回答，可以继续追问。
 
-当前版本：**0.4.0**
+当前版本：**0.5.0**
 
 ## 状态
 
@@ -167,7 +167,7 @@ tools\node.cmd tools\asar-cat.mjs <path-in-asar>
 - 宿主侧：`%TEMP%\dsh-quick-ask-host.log`
 - 伴生进程：`%TEMP%\dsh-quick-ask-companion.log`
 
-两边的每行都带 `[dsh-quick-ask@0.4.0]` 这样的版本标记，便于确认跑的是哪一版。
+两边的每行都带 `[dsh-quick-ask@0.5.0]` 这样的版本标记，便于确认跑的是哪一版。
 
 ## DSH 侧实现要点（已核实，DSH 0.2.2-rc.5）
 

@@ -961,8 +961,11 @@ export function drawPanel(api, hdc, { width, height, scale, fonts, state }) {
     closeHover ? THEME.hoverText : THEME.muted,
     api.DT_CENTER | api.DT_VCENTER | api.DT_SINGLELINE | api.DT_NOPREFIX,
   )
-  // 头部「最小化」：画一根短横线（—）。
-  // 作用是把面板收进任务栏，内容不丢，之后从任务栏点回来。
+  // 头部「最小化」：用字体里的减号字符（U+2212）。
+  //
+  // 不要用 MoveToEx/LineTo 手画：那条线会被笔宽的端点撑开，
+  // 而且画在整数坐标上时看着比真正的图标大一号、位置也偏。
+  // 直接用字符可以让三个按钮的字形基线一致。
   const minimizeHover = state.hover === 'minimizeX'
   if (minimizeHover) {
     const minimizeHoverRect = {
@@ -973,18 +976,17 @@ export function drawPanel(api, hdc, { width, height, scale, fonts, state }) {
     }
     fillRound(api, hdc, minimizeHoverRect, Math.round(5 * scale), THEME.hoverBg)
   }
-  {
-    const barWidth = Math.round(11 * scale)
-    const barThickness = Math.max(1, Math.round(1.5 * scale))
-    const centerY = Math.round(geometry.layout.header / 2)
-    const barPen = api.CreatePen(0, barThickness, minimizeHover ? THEME.hoverText : THEME.muted)
-    const oldBarPen = api.SelectObject(hdc, barPen)
-    api.MoveToEx(hdc, geometry.minimizeX.left + (geometry.minimizeX.right - geometry.minimizeX.left - barWidth) / 2, centerY, null)
-    api.LineTo(hdc, geometry.minimizeX.left + (geometry.minimizeX.right - geometry.minimizeX.left + barWidth) / 2, centerY)
-    api.SelectObject(hdc, oldBarPen)
-    api.DeleteObject(barPen)
-  }
-  // 头部「最大化/还原」：常见的方框图标（还原时是错开的两个方框）。
+  drawText(
+    api,
+    hdc,
+    fonts.get(Math.round(16 * scale), api.FW_NORMAL, FONT_UI),
+    '−',
+    { left: geometry.minimizeX.left, top: 0, right: geometry.minimizeX.right, bottom: layout.header - 1 },
+    minimizeHover ? THEME.hoverText : THEME.muted,
+    api.DT_CENTER | api.DT_VCENTER | api.DT_SINGLELINE | api.DT_NOPREFIX,
+  )
+  // 头部「最大化/还原」：同样是字体字符。
+  // 最大化用一个方框字符（U+25A1），还原用两个错开的小方框。
   const maximizeHover = state.hover === 'maximizeX'
   if (maximizeHover) {
     const maximizeHoverRect = {
@@ -995,42 +997,15 @@ export function drawPanel(api, hdc, { width, height, scale, fonts, state }) {
     }
     fillRound(api, hdc, maximizeHoverRect, Math.round(5 * scale), THEME.hoverBg)
   }
-  {
-    const boxSize = Math.round(10 * scale)
-    const stroke = Math.max(1, Math.round(1.5 * scale))
-    const color = maximizeHover ? THEME.hoverText : THEME.muted
-    const cx = (geometry.maximizeX.left + geometry.maximizeX.right) / 2
-    const cy = geometry.layout.header / 2
-    const boxPen = api.CreatePen(0, stroke, color)
-    const oldBoxPen = api.SelectObject(hdc, boxPen)
-    if (state.expanded === true) {
-      // 还原：两个错开的方框，前面那个只画三条边。
-      const backLeft = Math.round(cx - boxSize / 2 + 3 * scale)
-      const backTop = Math.round(cy - boxSize / 2 - 2 * scale)
-      api.MoveToEx(hdc, backLeft, backTop, null)
-      api.LineTo(hdc, backLeft + boxSize, backTop)
-      api.LineTo(hdc, backLeft + boxSize, backTop + boxSize)
-      api.MoveToEx(hdc, backLeft, backTop + boxSize, null)
-      api.LineTo(hdc, backLeft + boxSize, backTop + boxSize)
-      const frontLeft = Math.round(cx - boxSize / 2 - 2 * scale)
-      const frontTop = Math.round(cy - boxSize / 2 + 3 * scale)
-      api.MoveToEx(hdc, frontLeft, frontTop, null)
-      api.LineTo(hdc, frontLeft + boxSize, frontTop)
-      api.LineTo(hdc, frontLeft + boxSize, frontTop + boxSize)
-      api.LineTo(hdc, frontLeft, frontTop + boxSize)
-    } else {
-      // 最大化：单个方框。
-      const left = Math.round(cx - boxSize / 2)
-      const top = Math.round(cy - boxSize / 2)
-      api.MoveToEx(hdc, left, top, null)
-      api.LineTo(hdc, left + boxSize, top)
-      api.LineTo(hdc, left + boxSize, top + boxSize)
-      api.LineTo(hdc, left, top + boxSize)
-      api.LineTo(hdc, left, top)
-    }
-    api.SelectObject(hdc, oldBoxPen)
-    api.DeleteObject(boxPen)
-  }
+  drawText(
+    api,
+    hdc,
+    fonts.get(Math.round(14 * scale), api.FW_NORMAL, FONT_UI),
+    state.expanded === true ? '❐' : '□',
+    { left: geometry.maximizeX.left, top: 0, right: geometry.maximizeX.right, bottom: layout.header - 1 },
+    maximizeHover ? THEME.hoverText : THEME.muted,
+    api.DT_CENTER | api.DT_VCENTER | api.DT_SINGLELINE | api.DT_NOPREFIX,
+  )
 
   // 选区预览
   const selectionTop = layout.header

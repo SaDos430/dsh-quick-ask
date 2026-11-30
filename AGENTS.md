@@ -81,7 +81,10 @@ git tag -a v0.4.0 -m "把对话拆成逐回合的独立对话框"
   - `DSH_QA_SELFTEST=1` —— 走一遍划词→提问→回答。
   - `DSH_QA_SELFTEST_FOCUS=1` —— 面板弹出后自动聚焦追问框。
   - `DSH_QA_SELFTEST_FOLLOWUP=1` —— 面板弹出后自动提交一次追问。
+  - `DSH_QA_SELFTEST_MINIMIZE=1` —— 12 秒后最小化到任务栏，15 秒后恢复。
   - `DSH_QA_LIFETIME_MS=<ms>` —— 到点自动退出。
+- 语法检查输出 `$LASTEXITCODE` 要用 `cmd /c "set ELECTRON_RUN_AS_NODE=1 && ..."` 跑，
+  直接在 pwsh 里跑拿到的 `$LASTEXITCODE` 是空的。
 - 截图核对界面：`tools\screenshot.ps1 -X <x> -Y <y> -W <w> -H <h>`，
   输出到 `%TEMP%\qa-shot.png`。
 - 读 DSH 的 app.asar：`tools\node.cmd tools\asar-list.mjs` / `asar-grep.mjs` / `asar-cat.mjs`。
@@ -98,7 +101,18 @@ git tag -a v0.4.0 -m "把对话拆成逐回合的独立对话框"
 - **分层窗口只有一层 alpha。** 不要给内部自绘块挖洞（alpha=0），
   那只会让**背后的应用**透上来。alpha 只由外框圆角遮罩 `buildRoundMask()` 决定，
   内部块用 GDI+ 圆角路径直接铺，并且不碰到面板四角的圆角。
+- **最小化之后不能再推帧。** `UpdateLayeredWindow` 会把窗口拉回屏幕，
+  就再也缩不回去了。`render()` 开头要判断 `state.minimized` 直接返回。
+- **分层窗口恢复后必须重推一帧。** 最小化 → 恢复时，屏幕上的像素要重新
+  `UpdateLayeredWindow` 推一次，否则窗口是空的。
 - `.ps1` 文件纯 ASCII（见硬约束 3）。
+
+## 当前分支
+
+- `master` —— 已发布的功能（最新 tag `v0.4.0`）。
+- `feature/taskbar-minimize-panel` —— 进行中的功能：面板可最小化到任务栏、
+  从任务栏恢复（保留上一次的提问与回答）、旧会话推迟到下一次划词时才删。
+  **这条分支还没定版本号，也没打 tag**（按上面的规约要先问用户）。
 
 ## 本 profile 的两个坑
 

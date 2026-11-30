@@ -184,7 +184,23 @@ const panel = {
   userSized: false,
   /** 这次查询是否要被保留（不随面板关闭而删除）。 */
   keep: false,
+  /**
+   * 面板是不是被收在任务栏里（最小化）。
+   *
+   * 最小化**不**释放会话、也不清内容：用户从任务栏点回来，
+   * 要能看到上一次的提问和回答。
+   */
+  minimized: false,
 }
+
+/**
+ * 待删除的会话 id。
+ *
+ * 用户希望「保留前一次对话的内容直到进行新的划词询问，
+ * 再将旧的、未保存的会话删除」。所以关闭面板时**不**马上删，
+ * 只是记在这里，等下一次划词询问时统一清理。
+ */
+const pendingDelete = []
 
 /** 当前正在流入正文的那个回答回合（没有则为 undefined）。 */
 function currentAnswerTurn() {
@@ -315,6 +331,8 @@ function dispatchHostMessage(message) {
       panel.status = '正在思考…'
       panel.error = false
       panel.visible = true
+      // 面板可能正收在任务栏里：答案进来了要把它叫回来。
+      panel.minimized = false
       // 开一个新的「回答」回合，正文往它里面流。
       panel.turns.push({ kind: 'answer', text: '' })
       showPanel()
@@ -530,6 +548,17 @@ const answerWindow = kit.create({
   minHeight: 260,
   // 回答窗口要能接收键盘输入（追问框），所以不设 WS_EX_NOACTIVATE。
   activatable: true,
+  // 任务栏按钮：面板可以收进任务栏，之后从任务栏点回来。
+  taskbar: true,
+  onMinimized() {
+    // 收进任务栏：内容保留，会话也保留（不 release）。
+    panel.minimized = true
+    log('panel minimized to taskbar')
+  },
+  onRestored() {
+    panel.minimized = false
+    log('panel restored from taskbar')
+  },
   onPaint({ hdc, width, height }) {
     drawPanel(api, hdc, { width, height, scale: panelScale(), fonts, state: panel })
   },
@@ -642,6 +671,14 @@ const answerWindow = kit.create({
       closePanel()
       return
     }
+    if (id === 'minimizeX') {
+      minimizePanel()
+      return
+    }
+    if (id === 'maximizeX') {
+      toggleExpand()
+      return
+    }
     if (id === 'header' || id === 'scroll-thumb' || id === 'scroll-track') return
     if (id === 'input') {
       panel.inputFocused = true
@@ -661,7 +698,6 @@ const answerWindow = kit.create({
     panel.inputFocused = false
     answerWindow.repaint()
     if (id === 'copy') copyAnswer()
-    else if (id === 'expand') toggleExpand()
     else if (id === 'keep') toggleKeep()
     else if (id === 'close') closePanel()
   },
@@ -749,6 +785,8 @@ function showPanel() {
     ? { x: answerWindow.x, y: answerWindow.y }
     : panelPosition(width, height)
   const { x, y } = position
+  // 从任务栏收起来的面板被再次叫回来时：
+  // 位置和尺寸保持不变，内容也保持不变（上一次的提问和回答都在）。
   answerWindow.show(x, y, width, height, Math.round(10 * scale))
   log(`panel shown at (${x},${y}) size ${width}x${height} hwnd=${String(answerWindow.hwnd)}`)
   // 新窗口刚出现时光标可能已经停在某个控件上，这里清一下等下一次 WM_MOUSEMOVE。
@@ -795,14 +833,53 @@ function closePanel() {
   // 否则下次打开（或者下一次划词）还留着上次粘贴的半截话。
   panel.input = ''
   // 通知宿主：这条会话用完了。keep=true 时只释放不删文件。
+  //
+  // 注意：这里**不**删除「上一次」会话的内容 —— 删除推迟到下一次划词询问。
+  // 理由是用户希望「保留前一次对话的内容直到进行新的划词询问」。
+  // 所以这里只把 keep=true 的会话交回宿主（保留），未保留的会话
+  // 标记为待删除，由下一次划词时统一清理。
   if (panel.sessionId !== '') {
-    send({ type: 'release', sessionId: panel.sessionId, keep: panel.keep })
-    log(`released session ${panel.sessionId} (keep=${panel.keep})`)
+    if (panel.keep) {
+      send({ type: 'keep', sessionId: panel.sessionId, keep: true })
+      log(`kept session ${panel.sessionId}`)
+    } else {
+      // 不保留的会话：记下来，等下一次划词再删。
+      pendingDelete.push(panel.sessionId)
+      log(`session ${panel.sessionId} marked for deletion (on next ask)`)
+    }
   }
   panel.sessionId = ''
   panel.keep = false
   panel.status = ''
+  panel.minimized = false
   answerWindow.hide()
+}
+
+/**
+ * 把面板收进任务栏。
+ *
+ * 与 closePanel 的区别：内容、会话都留着，
+ * 用户从任务栏点回来还能看到上一次的提问与回答。
+ */
+function minimizePanel() {
+  panel.minimized = true
+  panel.hover = null
+  panel.inputFocused = false
+  answerWindow.minimize()
+  log('panel minimized')
+}
+
+/**
+ * 从任务栏把面板叫回来。
+ *
+ * 恢复时要重新 show：最小化之后窗口位置/尺寸还在，
+ * 但分层窗口的像素是 UpdateLayeredWindow 推上去的，
+ * 所以 restore() 内部会重推一帧。
+ */
+function restorePanel() {
+  panel.minimized = false
+  answerWindow.restore()
+  log('panel restored')
 }
 
 function toggleExpand() {
@@ -888,6 +965,9 @@ function onSendToAgent() {
     log(`released previous session ${panel.sessionId}`)
     panel.sessionId = ''
   }
+  // 新的划词询问开始了：这时候才把之前那些「没保存、已关闭」的会话删掉。
+  // （关闭面板时只是标记，不删——用户要求保留前一次对话直到新的划词。）
+  flushPendingDelete()
   panel.selection = text.length > 400 ? `${text.slice(0, 400)}…` : text
   // 新的一次查询从「不保留」开始，状态也清空。
   panel.keep = false
@@ -900,8 +980,24 @@ function onSendToAgent() {
   panel.error = false
   panel.scroll = 0
   panel.visible = true
+  panel.minimized = false
   showPanel()
   send({ type: 'ask', requestId: `${Date.now()}-${Math.random().toString(36).slice(2, 8)}`, text })
+}
+
+/**
+ * 真正把之前标记待删的会话删掉。
+ *
+ * 只删「没点保留、且面板已经关了」的那些；
+ * keep=true 的会话早就交回宿主保留了，不在这里动。
+ */
+function flushPendingDelete() {
+  if (pendingDelete.length === 0) return
+  for (const sessionId of pendingDelete) {
+    send({ type: 'release', sessionId, keep: false })
+    log(`deleted pending session ${sessionId}`)
+  }
+  pendingDelete.length = 0
 }
 
 function submitFollowup() {
@@ -958,6 +1054,9 @@ connect()
  *
  * DSH_QA_SELFTEST_FOLLOWUP=1 会再自动追问一次，
  * 用来检查「首问回答 / 我的追问 / 追问的回答」三个对话框是否分得开。
+ *
+ * DSH_QA_SELFTEST_MINIMIZE=1 会把面板收进任务栏，再过一会儿叫回来，
+ * 用来检查「最小化 → 从任务栏恢复，内容还在」。
  */
 if (process.env.DSH_QA_SELFTEST !== undefined) {
   setTimeout(() => {
@@ -979,6 +1078,16 @@ if (process.env.DSH_QA_SELFTEST !== undefined) {
       submitFollowup()
       log('selftest: followup submitted')
     }, 9000)
+  }
+  if (process.env.DSH_QA_SELFTEST_MINIMIZE !== undefined) {
+    setTimeout(() => {
+      minimizePanel()
+      log('selftest: minimized')
+    }, 12000)
+    setTimeout(() => {
+      restorePanel()
+      log('selftest: restored')
+    }, 15000)
   }
 }
 
@@ -1012,11 +1121,20 @@ let lastTick = Date.now()
  *  - 其他：一段划词文本，直接当成一次划词发给宿主。
  *
  * 这样在没有可靠选区的情况下也能驱动宿主做开发维护。
+ *
+ * **这是个开发钩子，不是正式功能。** 触发文件在临时目录里，
+ * 任何本机进程都能写 —— 所以 JSON 维护指令必须显式打开：
+ * 设置 `DSH_QA_ADMIN=1` 才生效。
+ * （纯文本那种「模拟一次划词」只是喂给宿主一段文字，没有副作用，
+ *  但为了口径一致，一起受这个开关控制。）
  */
 const ASK_TRIGGER = process.env.DSH_QA_TRIGGER ?? path.join(os.tmpdir(), 'dsh-quick-ask-ask.txt')
+/** 维护通道开关：只有显式设成 '1' 才接受 JSON 指令。 */
+const ADMIN_ENABLED = process.env.DSH_QA_ADMIN === '1'
 let lastTriggerCheck = 0
 
 function checkAskTrigger() {
+  if (!ADMIN_ENABLED) return
   const now = Date.now()
   if (now - lastTriggerCheck < 800) return
   lastTriggerCheck = now

@@ -146,10 +146,22 @@ export function createApi() {
     WS_CLIPCHILDREN: 0x02000000,
     WS_EX_LAYERED: 0x00080000,
     WS_EX_TOOLWINDOW: 0x00000080,
+    /**
+     * 让窗口在任务栏上有一个按钮。
+     *
+     * WS_POPUP 默认**不**在任务栏上出现（这是设计如此，不是 bug）。
+     * 想要任务栏按钮就必须显式加 WS_EX_APPWINDOW，
+     * 这样用户才能把面板收起来、之后从任务栏点回来。
+     */
+    WS_EX_APPWINDOW: 0x00040000,
     WS_EX_TOPMOST: 0x00000008,
     WS_EX_NOACTIVATE: 0x08000000,
     SW_SHOWNOACTIVATE: 4,
     SW_HIDE: 0,
+    /** 收进任务栏（最小化）。 */
+    SW_MINIMIZE: 6,
+    /** 从最小化恢复。 */
+    SW_RESTORE: 9,
     HWND_TOPMOST: -1,
     SWP_NOSIZE: 0x0001,
     SWP_NOMOVE: 0x0002,
@@ -181,6 +193,17 @@ export function createApi() {
     WM_KILLFOCUS: 0x0008,
     WM_TIMER: 0x0113,
     WM_QUIT: 0x0012,
+    /** 系统命令（最小化 / 还原 / 关闭都走这里）。 */
+    WM_SYSCOMMAND: 0x0112,
+    SC_MINIMIZE: 0xF020,
+    SC_RESTORE: 0xF120,
+    /** 窗口被激活 / 失去激活。任务栏点回来时先收到 WM_ACTIVATE。 */
+    WM_ACTIVATE: 0x0006,
+    /** WM_ACTIVATE 的 wParam：WA_INACTIVE = 0。 */
+    WA_INACTIVE: 0,
+    /** WM_SIZE 的尺寸类型：最小化了 / 还原了。 */
+    SIZE_MINIMIZED: 1,
+    SIZE_RESTORED: 0,
     HTCLIENT: 1,
     HTCAPTION: 2,
     HTLEFT: 10,

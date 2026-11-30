@@ -382,24 +382,26 @@ export function panelGeometry(scale, width, height) {
   return {
     layout,
     inset,
+    // 三个窗口按钮从右往左：× / □ / −
+    // （□ 放在中间：最大化夹在最小化和关闭之间。）
     closeX: {
       left: width - layout.closeButton.right,
       top: 0,
       right: width - inset,
       bottom: layout.header,
     },
-    // 最小化按钮：× 左边那一块。
-    minimizeX: {
-      left: width - layout.closeButton.right - layout.minimizeButton.right,
+    // 最大化/还原按钮：× 和 − 中间。
+    maximizeX: {
+      left: width - layout.closeButton.right - layout.maximizeButton.right,
       top: 0,
       right: width - layout.closeButton.right,
       bottom: layout.header,
     },
-    // 最大化/还原按钮：再往左一块。
-    maximizeX: {
-      left: width - layout.closeButton.right - layout.minimizeButton.right - layout.maximizeButton.right,
+    // 最小化按钮：最左边那块。
+    minimizeX: {
+      left: width - layout.closeButton.right - layout.maximizeButton.right - layout.minimizeButton.right,
       top: 0,
-      right: width - layout.closeButton.right - layout.minimizeButton.right,
+      right: width - layout.closeButton.right - layout.maximizeButton.right,
       bottom: layout.header,
     },
     // 追问区容器：输入框和四个按钮都落在这一块里面，
@@ -942,12 +944,14 @@ export function drawPanel(api, hdc, { width, height, scale, fonts, state }) {
   const geometry = panelGeometry(scale, width, height)
   const closeHover = state.hover === 'closeX'
   if (closeHover) {
-    // 这块不能伸到面板的右上角圆角里，否则会盖住圆角。
-    // 面板圆角半径是 10*scale，所以右边界留 14*scale。
+    // 悬停块要和 × 的绘制矩形对齐，不能各算各的 ——
+    // 之前右边写死 `width - 14*scale`，而 × 的矩形右边是 `width - 2`，
+    // 两者在缩放下差十几像素，块子被截掉半边还探到圆角外面。
+    // 现在用同一套坐标：块子的右边界跟着 × 的矩形走，只做内缩。
     const closeHoverRect = {
       left: geometry.closeX.left + Math.round(4 * scale),
       top: Math.round(6 * scale),
-      right: width - Math.round(14 * scale),
+      right: geometry.closeX.right - Math.round(4 * scale),
       bottom: Math.round(geometry.layout.header - 6 * scale),
     }
     fillRound(api, hdc, closeHoverRect, Math.round(5 * scale), THEME.hoverBg)

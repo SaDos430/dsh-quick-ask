@@ -63,12 +63,39 @@ git tag -a v0.4.0 -m "把对话拆成逐回合的独立对话框"
 - 安装方式：`link:` 装进 desktop profile
   （`C:\Users\陈梓彬\.dsh\profiles\desktop`）—— **工作树就是正在跑的代码**，
   改动要及时提交。
-- **改完代码要在插件页把 `dsh-quick-ask` 关掉再打开才生效**（HMR root 为空，
-  存文件不会热载）。
+- **改完代码要重载插件才生效**（HMR root 为空，存文件不会热载）。
+  agent **可以自己完成这一步**：用 `plugin_manager` 把 `include:dsh-quick-ask`
+  先 `set_plugin enabled: false`、再 `set_plugin enabled: true`，
+  两次都是 `application: applied` 才算重载成功（见下面「重载插件」小节）。
+  这属于「关掉再打开」同一件事，不算「安装插件」，不必额外问用户。
 - 插件**零运行时依赖**，且**不 import 任何 `@deepseek-ai/*`**（官方包只在 DSH
   安装目录里可达，直接 import 会让整个 dsh 起不来）。
 
 ## 环境与验证
+
+### 重载插件（改动生效的前提）
+
+插件是 `link:` 装的，**工作树就是正在跑的代码**，但 HMR root 为空，
+存文件不会热载。所以每次改完代码，必须重载一次插件。
+
+**agent 可以自己重载**，用 `plugin_manager` 两次调用：
+
+```
+plugin_manager(action="set_plugin", target="include:dsh-quick-ask", enabled=false)
+plugin_manager(action="set_plugin", target="include:dsh-quick-ask", enabled=true)
+```
+
+- 入口 id 是 `include:dsh-quick-ask`（`list_plugins` 里能看到，moduleName 是
+  `dsh-quick-ask`）。
+- 两次返回都必须是 `"application": "applied"` 才算成功；如果返回 `nextStep`，
+  按它说的做。
+- 这就是插件页上「关掉再打开」的同一件事，属于**重载**而不是**安装**，
+  所以不需要先问用户（硬约束 1 只管安装/卸载）。
+- 重载后伴生进程会重新起来：
+  `Get-CimInstance Win32_Process | Where-Object { $_.CommandLine -match 'companion\\main\.mjs' }`
+  应该能看到新的 `DeepSeek Harness.exe` 进程。
+
+### 其它
 
 - DSH 安装目录：`D:\DSH\DeepSeek Harness.exe`，`app.asar` 在 `D:\DSH\resources\app.asar`。
 - 语法检查（需 `ELECTRON_RUN_AS_NODE=1`）：

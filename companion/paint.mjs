@@ -28,6 +28,9 @@ export const THEME = {
   // 追问框获得焦点：底色提亮 + 蓝色描边。
   // 蓝是整个面板里唯一的彩色，一眼就能和「只是鼠标悬停」区分开。
   inputFocusBg: rgb(0x1a, 0x1f, 0x28),
+  // 输入框里被选中的文字底色。深蓝而不是灰：
+  // 输入框聚焦时的底色本来就是偏蓝的深色，灰色选区在上面根本看不出来。
+  inputSelectionBg: rgb(0x2d, 0x4f, 0x7a),
   focusBorder: rgb(0x4f, 0x9c, 0xff),
   // 追问区（composer）容器：比输入框更亮一档的底 + 稍亮的描边，
   // 让「输入框 + 按钮」整体读成一个独立的对话框，而不是答案区下面的散件。
@@ -241,7 +244,7 @@ function measureHeight(api, hdc, font, text, width, format) {
 
 /** 工具条本身就是那颗「纯黑胶囊」：窗口大小 = 胶囊大小。 */
 export const TOOLBAR_HEIGHT = 36
-export const TOOLBAR_WIDTH = 124
+export const TOOLBAR_WIDTH = 196
 
 export function layoutToolbar(scale) {
   const height = Math.round(TOOLBAR_HEIGHT * scale)
@@ -251,29 +254,101 @@ export function layoutToolbar(scale) {
     height,
     radius: Math.round(height / 2),
     fontSize: Math.round(14 * scale),
+    dividerWidth: Math.max(1, Math.round(scale)),
+    pad: Math.round(10 * scale),
   }
 }
 
-export function drawToolbar(api, hdc, { width, height, scale, fonts, hovering }) {
+/**
+ * 工具条内部的两段几何。
+ *
+ *   [ 发给 Agent | 追问 ]
+ *
+ * `divider.x` 是中间那条竖线的位置；左边一段是主操作，右边一段是追问。
+ */
+export function toolbarGeometry(scale, width, height) {
   const layout = layoutToolbar(scale)
+  // 分隔线放在 62% 处：「发给 Agent」比「追问」长得多。
+  const dividerX = Math.round(width * 0.62)
+  const half = Math.max(1, Math.round(layout.dividerWidth / 2))
+  const gap = Math.round(height * 0.26)
+  return {
+    primary: { left: layout.pad, top: 0, right: dividerX - half * 2, bottom: height },
+    divider: { x: dividerX, top: gap, bottom: height - gap },
+    secondary: { left: dividerX + half * 2, top: 0, right: width - layout.pad, bottom: height },
+  }
+}
+
+/** 工具条命中：返回 'primary'（发给 Agent）或 'secondary'（追问）。 */
+export function toolbarHitTest(scale, width, height, point) {
+  const geometry = toolbarGeometry(scale, width, height)
+  return point.x < geometry.divider.x ? 'primary' : 'secondary'
+}
+
+export function drawToolbar(api, hdc, { width, height, scale, fonts, hover, followupEnabled = true }) {
+  const layout = layoutToolbar(scale)
+  const geometry = toolbarGeometry(scale, width, height)
   const inset = Math.max(1, Math.round(scale))
+  const active = hover === 'primary' || hover === 'secondary'
   // 先用边框色铺满整窗：窗口的 alpha 遮罩会把四角圆掉，露出来的这一圈就是描边。
-  fill(api, hdc, { left: 0, top: 0, right: width, bottom: height }, hovering ? THEME.hoverBorder : THEME.border)
+  fill(
+    api,
+    hdc,
+    { left: 0, top: 0, right: width, bottom: height },
+    active ? THEME.hoverBorder : THEME.border,
+  )
   // 再内缩 1px 铺底色，得到干净的 1px 浅灰边；悬停时底色微微变浅。
   roundRect(
     api,
     hdc,
     { left: inset, top: inset, right: width - inset, bottom: height - inset },
     Math.max(1, Math.round((height - inset * 2) / 2)),
-    hovering ? THEME.hoverBg : THEME.bg,
+    active ? THEME.hoverBg : THEME.bg,
+  )
+  // 悬停的那一段盖一个内缩的圆角块：胶囊太小，只有这一块能明确回答
+  // 「我点的是左半边还是右半边」。
+  if (active) {
+    const segment = hover === 'primary' ? geometry.primary : geometry.secondary
+    const blockInset = Math.round(4 * scale)
+    fillRound(
+      api,
+      hdc,
+      {
+        left: segment.left - blockInset,
+        top: blockInset,
+        right: segment.right + blockInset,
+        bottom: height - blockInset,
+      },
+      Math.round(7 * scale),
+      THEME.bgHover,
+    )
+  }
+  // 中间那条分隔竖线。
+  const pen = api.CreatePen(0 /* PS_SOLID */, layout.dividerWidth, THEME.borderDim)
+  const oldPen = api.SelectObject(hdc, pen)
+  api.MoveToEx(hdc, geometry.divider.x, geometry.divider.top, null)
+  api.LineTo(hdc, geometry.divider.x, geometry.divider.bottom)
+  api.SelectObject(hdc, oldPen)
+  api.DeleteObject(pen)
+
+  const font = fonts.get(layout.fontSize, api.FW_BOLD, FONT_UI)
+  drawText(
+    api,
+    hdc,
+    font,
+    '发给 Agent',
+    geometry.primary,
+    THEME.text,
+    api.DT_CENTER | api.DT_VCENTER | api.DT_SINGLELINE | api.DT_NOPREFIX,
   )
   drawText(
     api,
     hdc,
-    fonts.get(layout.fontSize, api.FW_BOLD, FONT_UI),
-    '发给 Agent',
-    { left: 0, top: 1, right: width - 1, bottom: height - 1 },
-    THEME.text,
+    font,
+    '追问',
+    geometry.secondary,
+    // 没有活着的会话时「追问」点不动，用灰字说清楚，别让人以为点了没反应。
+    followupEnabled ? THEME.text : THEME.muted,
     api.DT_CENTER | api.DT_VCENTER | api.DT_SINGLELINE | api.DT_NOPREFIX,
   )
 }
@@ -291,7 +366,10 @@ export function layoutPanel(scale) {
   const selectionHeight = Math.round(46 * scale)
   // 追问区单独占一条带子：比普通行高一点，好让「输入框 + 按钮」整体
   // 读成一个对话框，而不是答案区下面随便挂着几块控件。
-  const composerHeight = Math.round(34 * scale)
+  // 输入框现在是**三行高**的：追问经常要打长句子，单行只能看见尾巴。
+  const inputLineHeight = Math.round(18 * scale)
+  const inputPadY = Math.round(6 * scale)
+  const composerHeight = inputLineHeight * 3 + inputPadY * 2
   // 追问区容器离面板底边的距离。
   // 必须 ≥ 面板圆角半径（10*scale），否则容器的直角会盖住面板底部的圆角。
   const composerMargin = Math.round(12 * scale)
@@ -303,6 +381,8 @@ export function layoutPanel(scale) {
     selectionHeight,
     composerHeight,
     composerMargin,
+    inputLineHeight,
+    inputPadY,
     closeButton: {
       left: 0,
       top: 0,
@@ -488,40 +568,68 @@ export function panelIsClickable(id) {
 }
 
 /**
- * 文本光标（IDC_IBEAM）：悬停/聚焦在追问输入框上时在文字末尾画一根竖线。
+ * 把追问输入的文字按宽度折成多行。
  *
- * 这是「选中反馈」的落点：输入框是自绘的，没有系统的 caret，
- * 所以聚焦与否只能靠这根竖线 + 边框提亮来表达。
+ * 输入框是自绘的，没有系统编辑框，所以折行也得自己算。
+ * 逐字符累加宽度（`charWidth` 有缓存），超宽时退回最近一个可断点：
+ * 空格之后、或任意 CJK 字符之后（中文不靠空格断行）。
+ * 一个可断点都没有时（一长串英文/数字）就在当前位置硬断，避免整行溢出。
  *
- * @param {number} scale
- * @param {number} fontSize 字号（物理像素）
- * @param {string} text 已输入的文字
- * @param {number} textLeft 文字起点 x（物理像素）
- * @param {number} textTop 文字框顶部 y
- * @param {number} textBottom 文字框底部 y
- * @returns {{x:number, top:number, bottom:number}|null} 光标的竖线位置
+ * 每行返回 `offsets` —— 行内每个字符左边界相对行首的累计宽度。
+ * 有了它，main.mjs 拿到鼠标坐标就能反查插入点，不必自己再调 GDI。
+ *
+ * @returns {{start:number, end:number, width:number, offsets:number[]}[]}
+ *   至少一行；空文本返回一行 `{start:0,end:0,width:0,offsets:[0]}`。
  */
-export function caretRect(api, hdc, fonts, scale, fontSize, text, textLeft, textTop, textBottom) {
-  const font = fonts.get(Math.round(fontSize), api.FW_NORMAL, FONT_UI)
-  let width = 0
-  if (typeof text === 'string' && text !== '') {
-    const slot = api.koffi.alloc('QA_SIZE', 1)
-    const old = api.SelectObject(hdc, font)
-    try {
-      api.koffi.encode(slot, 'QA_SIZE', { cx: 0, cy: 0 })
-      api.GetTextExtentPoint32W(hdc, wideString(text), text.length, slot)
-      width = api.koffi.decode(slot, 'QA_SIZE').cx
-    } catch {
-      width = 0
-    } finally {
-      api.SelectObject(hdc, old)
-      api.koffi.free(slot)
-    }
+export function wrapInputText(api, hdc, font, text, maxWidth) {
+  const limit = Math.max(1, Math.floor(maxWidth))
+  if (typeof text !== 'string' || text === '') {
+    return [{ start: 0, end: 0, width: 0, offsets: [0] }]
   }
-  const x = Math.round(textLeft + width)
-  const top = Math.round(textTop + Math.round(fontSize * 0.18))
-  const bottom = Math.round(textBottom - Math.round(fontSize * 0.18))
-  return { x, top: Math.min(top, bottom - 1), bottom }
+  const widths = []
+  for (let i = 0; i < text.length; i++) widths.push(charWidth(api, hdc, font, text[i]))
+
+  const lines = []
+  let start = 0
+  while (start < text.length) {
+    let offset = 0
+    let offsets = [0]
+    let lastBreak = -1
+    let end = start
+    let i = start
+    for (; i < text.length; i++) {
+      const w = widths[i]
+      // 本行已经装不下这一个字符了（且不是行首那一个）就停在这里。
+      if (offset + w > limit && i > start) break
+      offset += w
+      offsets.push(offset)
+      end = i + 1
+      // 可断点：空格、制表符之后，或任何非 ASCII（CJK、全角标点）之后。
+      if (text[i] === ' ' || text[i] === '\t' || text.charCodeAt(i) >= 0x2e80) lastBreak = i + 1
+    }
+    // 有可断点就退回去断，让断点处的空格留在行尾而不是顶到下一行开头。
+    if (i < text.length && lastBreak > start) {
+      end = lastBreak
+      offset = 0
+      offsets = [0]
+      for (let k = start; k < end; k++) {
+        offset += widths[k]
+        offsets.push(offset)
+      }
+    }
+    lines.push({ start, end, width: offset, offsets })
+    start = end
+  }
+  if (lines.length === 0) lines.push({ start: 0, end: 0, width: 0, offsets: [0] })
+  return lines
+}
+
+/** 光标所在的字符下标（0..text.length）对应到哪一行。 */
+export function lineIndexOfCaret(lines, caret) {
+  for (let i = 0; i < lines.length; i++) {
+    if (caret <= lines[i].end) return i
+  }
+  return Math.max(0, lines.length - 1)
 }
 
 /**
@@ -1276,43 +1384,101 @@ export function drawPanel(api, hdc, { width, height, scale, fonts, state }) {
     inputFocused ? THEME.inputFocusBg : inputHover ? THEME.hoverBg : THEME.inputBg,
     inputFocused ? THEME.focusBorder : inputHover ? THEME.hoverBorder : THEME.borderDim,
   )
-  const placeholder = state.input ?? ''
+  const inputText = state.input ?? ''
+  const inputFont = fonts.get(inputFontSize, api.FW_NORMAL, FONT_UI)
+  const lineHeight = geometry.layout.inputLineHeight
+  const inputPadY = geometry.layout.inputPadY
   const inputTextLeft = geometry.input.left + inputPadding
   const inputTextRight = geometry.input.right - inputPadding
-  drawText(
-    api,
-    hdc,
-    fonts.get(inputFontSize, api.FW_NORMAL, FONT_UI),
-    placeholder === '' ? '追问…' : placeholder,
-    {
-      left: inputTextLeft,
-      top: geometry.input.top,
-      right: inputTextRight,
-      bottom: geometry.input.bottom - 1,
-    },
-    placeholder === '' ? (inputHover || inputFocused ? THEME.text : THEME.muted) : THEME.text,
-    api.DT_LEFT | api.DT_VCENTER | api.DT_SINGLELINE | api.DT_NOPREFIX,
+  const maxWidth = Math.max(1, inputTextRight - inputTextLeft)
+  const inputTextTop = geometry.input.top + inputPadY
+  const visibleLines = Math.max(
+    1,
+    Math.floor((geometry.input.bottom - geometry.input.top - inputPadY * 2) / lineHeight),
   )
-  // I 型光标：只在真的拿到焦点时画（悬停不画，避免误以为已经能打字）。
-  if (inputFocused) {
-    const caret = caretRect(
+
+  // 折行 + 让光标始终留在可见区里（打字/按方向键时自动滚动）。
+  const lines = wrapInputText(api, hdc, inputFont, inputText, maxWidth)
+  const caret = Math.max(0, Math.min(inputText.length, state.caret ?? inputText.length))
+  const caretRow = lineIndexOfCaret(lines, caret)
+  let scroll = Math.max(0, state.inputScroll ?? 0)
+  if (caretRow < scroll) scroll = caretRow
+  else if (caretRow >= scroll + visibleLines) scroll = caretRow - visibleLines + 1
+  scroll = Math.max(0, Math.min(scroll, Math.max(0, lines.length - visibleLines)))
+  // 回写给状态：main.mjs 反查点击位置时要用同一份排版。
+  state.inputScroll = scroll
+  state.inputLayout = {
+    lines,
+    lineHeight,
+    textTop: inputTextTop,
+    textLeft: inputTextLeft,
+    maxWidth,
+    visibleLines,
+    scroll,
+  }
+
+  if (inputText === '') {
+    drawText(
       api,
       hdc,
-      fonts,
-      scale,
-      inputFontSize,
-      placeholder,
-      inputTextLeft,
-      geometry.input.top,
-      geometry.input.bottom - 1,
+      inputFont,
+      '追问…',
+      { left: inputTextLeft, top: inputTextTop, right: inputTextRight, bottom: inputTextTop + lineHeight },
+      inputHover || inputFocused ? THEME.text : THEME.muted,
+      api.DT_LEFT | api.DT_VCENTER | api.DT_SINGLELINE | api.DT_NOPREFIX,
     )
-    if (caret !== null) {
-      const pen = api.CreatePen(0 /* PS_SOLID */, Math.max(1, Math.round(scale)), THEME.text)
-      const oldPen = api.SelectObject(hdc, pen)
-      api.MoveToEx(hdc, caret.x, caret.top, null)
-      api.LineTo(hdc, caret.x, caret.bottom)
-      api.SelectObject(hdc, oldPen)
-      api.DeleteObject(pen)
+  } else {
+    // 选区：先铺底块，再画文字，避免文字被底色压住。
+    const anchor = state.selAnchor ?? -1
+    const hasSelection = anchor >= 0 && anchor !== caret
+    const selFrom = hasSelection ? Math.min(anchor, caret) : -1
+    const selTo = hasSelection ? Math.max(anchor, caret) : -1
+
+    for (let i = 0; i < visibleLines; i++) {
+      const row = scroll + i
+      if (row >= lines.length) break
+      const line = lines[row]
+      const top = inputTextTop + i * lineHeight
+      if (hasSelection && selTo > line.start && selFrom < line.end) {
+        const a = Math.max(selFrom, line.start) - line.start
+        const b = Math.min(selTo, line.end) - line.start
+        const x1 = inputTextLeft + (line.offsets[a] ?? 0)
+        const x2 = inputTextLeft + (line.offsets[b] ?? line.width)
+        fill(
+          api,
+          hdc,
+          {
+            left: Math.round(x1),
+            top,
+            // 至少 1px 宽：空行上的选区也得看得见。
+            right: Math.round(Math.max(x2, x1 + 1)),
+            bottom: top + lineHeight,
+          },
+          THEME.inputSelectionBg,
+        )
+      }
+      drawText(
+        api,
+        hdc,
+        inputFont,
+        inputText.slice(line.start, line.end),
+        { left: inputTextLeft, top, right: inputTextRight, bottom: top + lineHeight },
+        THEME.text,
+        api.DT_LEFT | api.DT_VCENTER | api.DT_SINGLELINE | api.DT_NOPREFIX,
+      )
+    }
+
+    // I 型光标：只在真的拿到焦点时画（悬停不画，避免误以为已经能打字）。
+    const caretVisibleRow = caretRow - scroll
+    if (inputFocused && caretVisibleRow >= 0 && caretVisibleRow < visibleLines) {
+      const line = lines[caretRow]
+      const offsetIndex = Math.min(Math.max(0, caret - line.start), line.offsets.length - 1)
+      const x = Math.round(inputTextLeft + (line.offsets[offsetIndex] ?? 0))
+      const top = inputTextTop + caretVisibleRow * lineHeight + Math.round(2 * scale)
+      const bottom = inputTextTop + caretVisibleRow * lineHeight + lineHeight - Math.round(2 * scale)
+      // 用 fill() 而不是 GDI 画线：分层 DIB 上画线会引入笔宽/端点偏移，
+      // 一条 2px 宽的矩形最直观、也不会被抗锯齿糊掉。
+      fill(api, hdc, { left: x, top, right: x + Math.max(1, Math.round(1.5 * scale)), bottom }, THEME.text)
     }
   }
 

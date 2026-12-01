@@ -61,6 +61,18 @@ const TERMINAL_CLASSES = new Set([
 /** 一次读选的等待上限（毫秒）。UIA 打到卡住的应用上会挂住。 */
 const READ_TIMEOUT_MS = 1200
 
+/** 注入 Ctrl+C 之后等剪贴板变化的上限（毫秒）。 */
+const CLIPBOARD_WAIT_MS = 500
+
+/**
+ * 合成按键每个事件之间的间隔（毫秒）。
+ *
+ * Chromium/Electron 会把同一毫秒内到达的 keydown/keyup 合并处理，
+ * 零间隔连发时整组事件常被丢弃 —— 这时剪贴板永远等不到序列号变化，
+ * 表现就是「划了词但没反应」。
+ */
+const KEY_STEP_MS = 18
+
 /** 读剪贴板里的文本（独立函数：面板的粘贴也用它）。 */
 export function readClipboardText(api) {
   try {
@@ -213,12 +225,15 @@ export function createSelectionReader(api) {
   const writeClipboard = (text) => writeClipboardText(api, text)
 
   /** 注入 Ctrl+C。带扫描码，否则 Chromium/WebView2 一类不认合成按键。 */
-  function sendCopyShortcut() {
+  async function sendCopyShortcut() {
     const ctrlScan = Number(api.MapVirtualKeyW(api.VK_CONTROL, 0))
     const cScan = Number(api.MapVirtualKeyW(api.VK_C, 0))
     api.keybd_event(api.VK_CONTROL, ctrlScan, api.KEYEVENTF_SCANCODE, 0)
+    await sleep(KEY_STEP_MS)
     api.keybd_event(api.VK_C, cScan, api.KEYEVENTF_SCANCODE, 0)
+    await sleep(KEY_STEP_MS)
     api.keybd_event(api.VK_C, cScan, api.KEYEVENTF_SCANCODE | api.KEYEVENTF_KEYUP, 0)
+    await sleep(KEY_STEP_MS)
     api.keybd_event(api.VK_CONTROL, ctrlScan, api.KEYEVENTF_SCANCODE | api.KEYEVENTF_KEYUP, 0)
   }
 
@@ -230,9 +245,12 @@ export function createSelectionReader(api) {
 
     const previous = readClipboard()
     const sequenceBefore = Number(api.GetClipboardSequenceNumber())
-    sendCopyShortcut()
+    // 手势是在鼠标松开的那一刻触发的，目标应用这时可能还在处理 WM_LBUTTONUP、
+    // 来不及把「当前选区」更新到可复制状态。先让一拍再注入。
+    await sleep(KEY_STEP_MS * 2)
+    await sendCopyShortcut()
 
-    const deadline = Date.now() + 900
+    const deadline = Date.now() + CLIPBOARD_WAIT_MS
     while (Date.now() < deadline) {
       await sleep(40)
       const sequence = Number(api.GetClipboardSequenceNumber())
@@ -262,7 +280,7 @@ export function createSelectionReader(api) {
 }
 
 /** 读窗口类名。 */
-function readClassName(api, hwnd) {
+export function readClassName(api, hwnd) {
   try {
     const buffer = Buffer.alloc(512)
     const length = api.GetClassNameW(hwnd, buffer, 256)

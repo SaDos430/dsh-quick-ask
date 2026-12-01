@@ -16,8 +16,8 @@ import path from 'node:path'
 import { createApi, declareDpiAwareness, readWorkArea } from './win32.mjs'
 import { createWindowKit, runLoop } from './window.mjs'
 import { createGestureDetector } from './gesture.mjs'
-import { createSelectionReader, readClipboardText } from './selection.mjs'
-import { createFontCache, drawPanel, drawToolbar, layoutPanel, layoutToolbar, panelHitTest, panelIsClickable, setGdiplus } from './paint.mjs'
+import { createSelectionReader, readClassName, readClipboardText } from './selection.mjs'
+import { createFontCache, drawPanel, drawToolbar, layoutPanel, layoutToolbar, panelHitTest, panelIsClickable, setGdiplus, toolbarHitTest } from './paint.mjs'
 
 import { createGdiplus } from './gdiplus.mjs'
 import { sleep } from './util.mjs'
@@ -44,7 +44,8 @@ const reader = createSelectionReader(api)
 
 /** 当前划词状态。 */
 let selection = null
-let toolbarHover = false
+/** 鼠标悬在工具条的哪一半：null / 'primary'（发给 Agent）/ 'secondary'（追问）。 */
+let toolbarHover = null
 let toolbarVisible = false
 let toolbarShownAt = 0
 /** 工具条的屏幕矩形，用来判断点击是不是落在外面。 */
@@ -171,6 +172,15 @@ const panel = {
   scroll: 0,
   input: '',
   inputFocused: false,
+  /** 插入点（字符下标）与选区锚点（-1 = 没有选区）。 */
+  caret: 0,
+  selAnchor: -1,
+  /** 输入框内部的纵向滚动（第几行起显示），由绘制时按光标位置自动修正。 */
+  inputScroll: 0,
+  /** 上一次绘制留下的输入框排版（行、行高、每字符宽度），点击定位要用。 */
+  inputLayout: null,
+  /** 鼠标在输入框里按下并拖动选择中。 */
+  inputDragging: false,
   expanded: false,
   /** 当前悬停的可点区域 id（null = 不在任何可点区域上）。 */
   hover: null,
@@ -371,20 +381,28 @@ const toolbar = kit.create({
   // 分层窗口：圆角由逐像素 alpha 遮罩实现，边缘才有抗锯齿。
   layered: true,
   onPaint({ hdc, width, height }) {
-    drawToolbar(api, hdc, { width, height, scale: toolbarScale(), fonts, hovering: toolbarHover })
+    drawToolbar(api, hdc, {
+      width,
+      height,
+      scale: toolbarScale(),
+      fonts,
+      hover: toolbarHover,
+      followupEnabled: panel.sessionId !== '',
+    })
   },
   onHitTest() {
     return api.HTCLIENT
   },
-  onMouseMove() {
-    if (toolbarHover) return
-    toolbarHover = true
-    log('toolbar hover on')
+  onMouseMove(point) {
+    const hover = toolbarHitTest(toolbarScale(), toolbar.width, toolbar.height, point)
+    if (toolbarHover === hover) return
+    toolbarHover = hover
+    log(`toolbar hover ${hover}`)
     toolbar.repaint()
   },
   onMouseLeave() {
-    if (!toolbarHover) return
-    toolbarHover = false
+    if (toolbarHover === null) return
+    toolbarHover = null
     log('toolbar hover off')
     toolbar.repaint()
   },
@@ -392,11 +410,12 @@ const toolbar = kit.create({
     log(`toolbar down at (${point.x},${point.y})`)
   },
   onClick(point) {
-    // 整个工具条只有一个动作：点哪儿都算「发给 Agent」。
-    // 不做按钮矩形判定——边缘点偏一格就变成"点了没反应"，不值得。
-    log(`toolbar up at (${point.x},${point.y})`)
-    toolbarHover = false
-    onSendToAgent()
+    // 胶囊切成两半：左「发给 Agent」开新会话，右「追问」在原会话上继续。
+    const id = toolbarHitTest(toolbarScale(), toolbar.width, toolbar.height, point)
+    log(`toolbar up at (${point.x},${point.y}) segment=${id}`)
+    toolbarHover = null
+    if (id === 'secondary') onFollowupFromToolbar()
+    else onSendToAgent()
   },
 })
 
@@ -569,6 +588,15 @@ const answerWindow = kit.create({
     return id === 'header' ? api.HTCAPTION : api.HTCLIENT
   },
   onMouseMove(point) {
+    // 在输入框里按住拖动：实时把插入点挪过去，形成选区。
+    if (panel.inputDragging) {
+      const caret = inputCaretFromPoint(point)
+      if (caret !== null && caret !== panel.caret) {
+        panel.caret = caret
+        answerWindow.repaint()
+      }
+      return
+    }
     // 正在拖边缘缩放：按位移改尺寸，左上方向同步移动原点。
     if (panel.resize !== null) {
       applyResize(point)
@@ -618,6 +646,8 @@ const answerWindow = kit.create({
     return panelIsClickable(id) ? handCursor : undefined
   },
   onCaptureLost() {
+    // 抓取被别处抢走：拖动选字也要作废，否则光标会一直跟着鼠标。
+    panel.inputDragging = false
     if (panel.resize !== null) {
       log('resize cancelled (capture lost)')
       panel.resize = null
@@ -653,9 +683,35 @@ const answerWindow = kit.create({
       const up = point.y < (panel.flow.thumb?.top ?? panel.flow.track.top)
       panel.scroll = Math.max(0, Math.min(panel.flow.maxScroll, panel.scroll + (up ? -page : page)))
       answerWindow.repaint()
+      return
+    }
+    if (id === 'input') {
+      // 按下就把插入点挪到鼠标处，并开始拖动选择。
+      panel.inputFocused = true
+      const caret = inputCaretFromPoint(point)
+      if (caret !== null) {
+        panel.caret = caret
+        panel.selAnchor = caret
+        panel.inputDragging = true
+        answerWindow.capture()
+      }
+      try {
+        api.SetForegroundWindow(answerWindow.hwnd)
+      } catch {
+        /* 抢不到焦点也不影响后续点击 */
+      }
+      answerWindow.repaint()
     }
   },
   onClick(point) {
+    if (panel.inputDragging) {
+      panel.inputDragging = false
+      answerWindow.releaseCapture()
+      // 单击（没有拖动）时锚点等于光标，等于没有选区，保持干净。
+      if (panel.selAnchor === panel.caret) panel.selAnchor = -1
+      answerWindow.repaint()
+      return
+    }
     if (panel.resize !== null) {
       panel.resize = null
       answerWindow.releaseCapture()
@@ -719,8 +775,7 @@ const answerWindow = kit.create({
   onChar(char) {
     if (!panel.inputFocused) return
     if (char === 0x08) {
-      // 退格
-      panel.input = panel.input.slice(0, -1)
+      deleteBackward()
     } else if (char === 0x0d) {
       // 回车统一在 WM_KEYDOWN 里处理，这里忽略，避免提交两次。
       return
@@ -731,7 +786,7 @@ const answerWindow = kit.create({
       pasteIntoInput()
       return
     } else if (char >= 0x20 && char !== 0x7f) {
-      panel.input = (panel.input + String.fromCharCode(char)).slice(0, 500)
+      insertText(String.fromCharCode(char))
     } else {
       return
     }
@@ -744,22 +799,211 @@ const answerWindow = kit.create({
       submitFollowup()
       return
     }
+    const shift = isKeyDown(0x10 /* VK_SHIFT */)
+    const ctrl = isKeyDown(0x11 /* VK_CONTROL */)
     // Ctrl+V 在部分输入法/键盘布局下也不产生 WM_CHAR。
-    if (key === 0x56 && (Number(api.GetAsyncKeyState(0x11)) & 0x8000) !== 0) {
+    if (key === 0x56 && ctrl) {
       pasteIntoInput()
+      return
     }
+    if (key === 0x41 && ctrl) {
+      // Ctrl+A：全选
+      panel.selAnchor = 0
+      panel.caret = panel.input.length
+      answerWindow.repaint()
+      return
+    }
+    // 方向键 / Home / End / Delete 都不产生 WM_CHAR，只能在这儿处理。
+    let handled = true
+    if (key === 0x25) moveCaretBy(-1, shift) // VK_LEFT
+    else if (key === 0x27) moveCaretBy(1, shift) // VK_RIGHT
+    else if (key === 0x26) moveCaretVertically(-1, shift) // VK_UP
+    else if (key === 0x28) moveCaretVertically(1, shift) // VK_DOWN
+    else if (key === 0x24) moveCaretTo(ctrl ? 0 : lineStartOf(panel.caret), shift) // VK_HOME
+    else if (key === 0x23) moveCaretTo(ctrl ? panel.input.length : lineEndOf(panel.caret), shift) // VK_END
+    else if (key === 0x2e) deleteForward() // VK_DELETE
+    else handled = false
+    if (handled) answerWindow.repaint()
   },
 })
 
-/** 把剪贴板文本插进追问框。 */
+function isKeyDown(vk) {
+  try {
+    return (Number(api.GetAsyncKeyState(vk)) & 0x8000) !== 0
+  } catch {
+    return false
+  }
+}
+
+/** 追问框最多收多少字（多行，比原来的单行宽松一些）。 */
+const INPUT_MAX = 1000
+
+/** 当前选区 [from, to)；没有选区返回 null。 */
+function selectionRange() {
+  const anchor = panel.selAnchor ?? -1
+  if (anchor < 0 || anchor === panel.caret) return null
+  return anchor < panel.caret ? [anchor, panel.caret] : [panel.caret, anchor]
+}
+
+/** 删掉选区；删了返回 true。 */
+function deleteSelection() {
+  const range = selectionRange()
+  if (range === null) return false
+  const [from, to] = range
+  panel.input = panel.input.slice(0, from) + panel.input.slice(to)
+  panel.caret = from
+  panel.selAnchor = -1
+  clampCaret()
+  return true
+}
+
+function clampCaret() {
+  panel.caret = Math.max(0, Math.min(panel.input.length, panel.caret ?? 0))
+}
+
+/** 在光标处插入文字（有选区就先删选区）。 */
+function insertText(text) {
+  if (typeof text !== 'string' || text === '') return
+  deleteSelection()
+  clampCaret()
+  const next = panel.input.slice(0, panel.caret) + text + panel.input.slice(panel.caret)
+  panel.input = next.slice(0, INPUT_MAX)
+  panel.caret = Math.min(panel.caret + text.length, panel.input.length)
+  panel.selAnchor = -1
+}
+
+function deleteBackward() {
+  if (deleteSelection()) return
+  clampCaret()
+  if (panel.caret <= 0) return
+  panel.input = panel.input.slice(0, panel.caret - 1) + panel.input.slice(panel.caret)
+  panel.caret -= 1
+}
+
+function deleteForward() {
+  if (deleteSelection()) return
+  clampCaret()
+  if (panel.caret >= panel.input.length) return
+  panel.input = panel.input.slice(0, panel.caret) + panel.input.slice(panel.caret + 1)
+}
+
+/** 左右移动光标；shift 为真时扩展选区（锚点不动）。 */
+function moveCaretBy(delta, shift) {
+  if (!shift && selectionRange() !== null) {
+    // 没有 shift 时按方向键 = 取消选区并跳到选区某一端（和系统编辑框一致）。
+    const range = selectionRange()
+    panel.caret = delta < 0 ? range[0] : range[1]
+    panel.selAnchor = -1
+    return
+  }
+  if (shift && panel.selAnchor < 0) panel.selAnchor = panel.caret
+  panel.caret = Math.max(0, Math.min(panel.input.length, panel.caret + delta))
+  if (!shift) panel.selAnchor = -1
+}
+
+function moveCaretTo(index, shift) {
+  if (shift && panel.selAnchor < 0) panel.selAnchor = panel.caret
+  panel.caret = Math.max(0, Math.min(panel.input.length, index))
+  if (!shift) panel.selAnchor = -1
+}
+
+/** 上下移动光标：按上次绘制的排版换行（没有排版信息就退化成行首/行尾）。 */
+function moveCaretVertically(direction, shift) {
+  const layout = panel.inputLayout
+  if (layout === null || layout === undefined) {
+    moveCaretTo(direction < 0 ? 0 : panel.input.length, shift)
+    return
+  }
+  const { lines } = layout
+  let row = 0
+  for (let i = 0; i < lines.length; i++) {
+    if (panel.caret <= lines[i].end) {
+      row = i
+      break
+    }
+    row = i
+  }
+  const line = lines[row]
+  const column = Math.max(0, Math.min(panel.caret - line.start, line.offsets.length - 1))
+  const x = line.offsets[column] ?? 0
+  const target = row + direction
+  if (target < 0) {
+    moveCaretTo(0, shift)
+    return
+  }
+  if (target >= lines.length) {
+    moveCaretTo(panel.input.length, shift)
+    return
+  }
+  // 目标行里找和当前列最接近的那个字符边界。
+  const next = lines[target]
+  let best = 0
+  for (let i = 0; i < next.offsets.length; i++) {
+    const value = next.offsets[i]
+    if (value <= x) best = i
+    else {
+      // 过了中点就算后一个边界（手感更接近系统的上下键）。
+      if (value - x < x - (next.offsets[best] ?? 0)) best = i
+      break
+    }
+  }
+  moveCaretTo(next.start + best, shift)
+}
+
+function lineStartOf(caret) {
+  const layout = panel.inputLayout
+  if (layout === null || layout === undefined) return 0
+  for (const line of layout.lines) {
+    if (caret <= line.end) return line.start
+  }
+  return 0
+}
+
+function lineEndOf(caret) {
+  const layout = panel.inputLayout
+  if (layout === null || layout === undefined) return panel.input.length
+  for (const line of layout.lines) {
+    if (caret <= line.end) return line.end
+  }
+  return panel.input.length
+}
+
+/**
+ * 鼠标位置 → 插入点（字符下标）。
+ *
+ * 用上次绘制留下的 `panel.inputLayout` 反查：先按 y 找行，
+ * 再在该行的 `offsets`（每字符左边界）里二分。
+ */
+function inputCaretFromPoint(point) {
+  const layout = panel.inputLayout
+  if (layout === null || layout === undefined) return null
+  const lines = layout.lines
+  const row = Math.floor((point.y - layout.textTop) / layout.lineHeight) + layout.scroll
+  if (row < 0) return 0
+  if (row >= lines.length) return panel.input.length
+  const line = lines[row]
+  const x = point.x - layout.textLeft
+  let index = 0
+  for (let i = 0; i < line.offsets.length; i++) {
+    if (line.offsets[i] <= x) index = i
+    else {
+      // 过了字符中点就贴到右边那个边界。
+      const left = line.offsets[index] ?? 0
+      if (line.offsets[i] - x < x - left) index = i
+      break
+    }
+  }
+  return Math.min(panel.input.length, line.start + index)
+}
+
+/** 把剪贴板文本插进追问框（多行：换行原样保留）。 */
 function pasteIntoInput() {
   const text = readClipboardText(api)
   if (typeof text !== 'string' || text === '') {
     answerWindow.repaint()
     return
   }
-  // 单行输入：换行折叠成空格
-  panel.input = (panel.input + text.replace(/[\r\n]+/g, ' ')).slice(0, 500)
+  insertText(text.replace(/\r\n?/g, '\n'))
   answerWindow.repaint()
 }
 
@@ -832,6 +1076,10 @@ function closePanel() {
   // 追问框里的内容只属于这一次面板：关掉就清空，
   // 否则下次打开（或者下一次划词）还留着上次粘贴的半截话。
   panel.input = ''
+  panel.caret = 0
+  panel.selAnchor = -1
+  panel.inputScroll = 0
+  panel.inputLayout = null
   // 通知宿主：这条会话用完了。keep=true 时只释放不删文件。
   //
   // 注意：这里**不**删除「上一次」会话的内容 —— 删除推迟到下一次划词询问。
@@ -933,14 +1181,43 @@ function copyAnswer() {
 /* ------------------------------------------------------------------ */
 
 let reading = false
+/** 读取进行中又来了新的划词：记下最后一次，读完补做。 */
+let pendingGesture = null
+
+/**
+ * 读不到选区时打一行诊断。
+ *
+ * 「划了没反应」最难查的就是不知道卡在哪一类应用上，所以把前台窗口类名、
+ * 以及是否命中终端白名单一起记下来。日志里一眼就能看出是 UIA 读不到，
+ * 还是剪贴板兜底被跳过。
+ */
+function logSelectionFailure(point) {
+  let className = ''
+  let foreground = ''
+  try {
+    foreground = String(api.GetForegroundWindow())
+    className = readClassName(api, Number(foreground))
+  } catch {
+    /* ignore */
+  }
+  log(
+    `selection gesture at (${point?.x},${point?.y}) but no text could be read ` +
+      `foreground=${foreground} class=${className === '' ? '<unknown>' : className}`,
+  )
+}
 
 async function onSelectionGesture(point) {
-  if (reading) return
+  if (reading) {
+    // 一次读取最坏要 1~2 秒，这期间的划词不能直接丢掉 ——
+    // 用户快速连划两次时，第二次往往才是他真正想要的那次。
+    pendingGesture = point
+    return
+  }
   reading = true
   try {
     const found = await reader.read()
     if (found === undefined) {
-      log('selection gesture detected but no text could be read')
+      logSelectionFailure(point)
       return
     }
     const rect =
@@ -952,6 +1229,12 @@ async function onSelectionGesture(point) {
     log(`read failed: ${error instanceof Error ? error.message : String(error)}`)
   } finally {
     reading = false
+    if (pendingGesture !== null) {
+      const next = pendingGesture
+      pendingGesture = null
+      // 排队的那次补做一次；放进微任务，避免在 finally 里同步递归。
+      void Promise.resolve().then(() => onSelectionGesture(next))
+    }
   }
 }
 
@@ -974,6 +1257,10 @@ function onSendToAgent() {
   panel.status = ''
   // 追问框是上一次面板的残留，新查询不该带着它。
   panel.input = ''
+  panel.caret = 0
+  panel.selAnchor = -1
+  panel.inputScroll = 0
+  panel.inputLayout = null
   panel.inputFocused = false
   panel.turns = []
   panel.status = '正在思考…'
@@ -983,6 +1270,44 @@ function onSendToAgent() {
   panel.minimized = false
   showPanel()
   send({ type: 'ask', requestId: `${Date.now()}-${Math.random().toString(36).slice(2, 8)}`, text })
+}
+
+/**
+ * 工具条上的「追问」：不新开会话，把这次划出来的文字接在上一轮对话后面问。
+ *
+ * 与「发给 Agent」的区别只有一个——带不带 sessionId。带上就复用原来那个
+ * agent 的上下文；不带就让宿主新建一个。
+ */
+function onFollowupFromToolbar() {
+  if (selection === null) return
+  const text = selection.text
+  hideToolbar()
+  if (panel.sessionId === '') {
+    // 上一次的会话已经释放了（面板被 × 关掉过），没有上下文可接。
+    // 这里退化成一次新提问：点了「追问」却什么都不发生更让人困惑。
+    log('followup requested without a live session; falling back to a new ask')
+    onSendToAgent()
+    return
+  }
+  panel.selection = text.length > 400 ? `${text.slice(0, 400)}…` : text
+  // 和输入框追问一样，先把「我问了什么」摆进对话里，别等回答回来才显示。
+  panel.turns.push({ kind: 'question', text })
+  panel.status = '正在思考…'
+  panel.error = false
+  panel.scroll = 0
+  panel.visible = true
+  panel.minimized = false
+  showPanel()
+  send({
+    type: 'ask',
+    requestId: `${Date.now()}-${Math.random().toString(36).slice(2, 8)}`,
+    text,
+    question: '',
+    // 让宿主把它渲染成「用户又划了一段文字」，而不是「用户补了半句话」。
+    fromSelection: true,
+    sessionId: panel.sessionId,
+  })
+  answerWindow.repaint()
 }
 
 /**
@@ -1004,6 +1329,10 @@ function submitFollowup() {
   const question = panel.input.trim()
   if (question === '') return
   panel.input = ''
+  panel.caret = 0
+  panel.selAnchor = -1
+  panel.inputScroll = 0
+  panel.inputLayout = null
   // 立刻把这条追问记进对话里：不等回答回来，面板上就该能看到「我问了什么」。
   // 后面宿主回的 answer-start 会再追加一个回答回合。
   panel.turns.push({ kind: 'question', text: question })
@@ -1059,35 +1388,110 @@ connect()
  * 用来检查「最小化 → 从任务栏恢复，内容还在」。
  */
 if (process.env.DSH_QA_SELFTEST !== undefined) {
+  // 自测默认用「真实节奏」（3 秒起工具条、4.5 秒问、6~9 秒做后续动作）。
+  // 想更快地看某一步，可以用 DSH_QA_SELFTEST_DELAY_MS 把 3 秒这一档整体压小，
+  // 后面几档按比例一起提前（截图核对时很有用：不用等十秒）。
+  const speedup = (() => {
+    const raw = Number(process.env.DSH_QA_SELFTEST_DELAY_MS ?? '')
+    if (!Number.isFinite(raw) || raw <= 0) return 1
+    return Math.max(0.15, raw / 3000)
+  })()
+  const at = (ms) => Math.round(ms * speedup)
   setTimeout(() => {
     showToolbar('角动量守恒 angular momentum conservation', { x: 300, y: 260, width: 260, height: 20 })
-  }, 3000)
-  setTimeout(() => {
-    onSendToAgent()
-  }, 4500)
+  }, at(3000))
+  if (process.env.DSH_QA_SELFTEST_TOOLBAR === undefined) {
+    setTimeout(() => {
+      onSendToAgent()
+    }, at(4500))
+  }
   if (process.env.DSH_QA_SELFTEST_FOCUS !== undefined) {
     setTimeout(() => {
       panel.inputFocused = true
       answerWindow.repaint()
       log('selftest: input focused')
-    }, 6000)
+    }, at(6000))
+  }
+  if (process.env.DSH_QA_SELFTEST_INPUT !== undefined) {
+    setTimeout(() => {
+      // 只填不提交：用来截图核对「多行折行 + 光标 + 选区」的渲染。
+      // 文字故意长到要折三行（输入框只有三行高）。
+      panel.input =
+        '角动量守恒的条件是什么？请对比线动量守恒，并举例说明花样滑冰运动员收臂加速的原理，' +
+        '最后总结两条守恒定律在什么参考系下成立。'
+      panel.caret = 24
+      panel.selAnchor = 8
+      panel.inputFocused = true
+      answerWindow.repaint()
+      log(`selftest: input filled (len=${panel.input.length} caret=${panel.caret} anchor=${panel.selAnchor})`)
+    }, at(9000))
   }
   if (process.env.DSH_QA_SELFTEST_FOLLOWUP !== undefined) {
     setTimeout(() => {
-      panel.input = '那它和线动量守恒有什么区别？'
+      // 多行输入框自测：故意打一段会折行的长文字，光标停在中间，
+      // 顺便验证「换行 + 光标在中间 + 选区」这条链路。
+      panel.input =
+        '那它和线动量守恒有什么区别？顺便解释一下角动量守恒在什么条件下成立，' +
+        '以及为什么花样滑冰运动员收臂会转得更快。'
+      panel.caret = panel.input.length
+      panel.selAnchor = -1
       submitFollowup()
       log('selftest: followup submitted')
-    }, 9000)
+    }, at(9000))
+  }
+  if (process.env.DSH_QA_SELFTEST_EDIT !== undefined) {
+    setTimeout(() => {
+      // 纯逻辑自测：在光标处插入、中间插入、删选区、点击反查。
+      // 不依赖真实按键，跑完把每项结果打到日志里（true = 通过）。
+      const report = []
+      panel.input = 'abcdef中文测试'
+      panel.caret = panel.input.length
+      panel.selAnchor = -1
+      insertText('!')
+      report.push(`insertEnd=${panel.input === 'abcdef中文测试!'}`)
+      panel.caret = 8
+      insertText('X')
+      report.push(`insertMid=${panel.input === 'abcdef中文X测试!'}`)
+      panel.selAnchor = 0
+      panel.caret = 6
+      deleteBackward()
+      report.push(`deleteSelection=${panel.input === '中文X测试!'}`)
+      panel.selAnchor = -1
+      panel.caret = 2
+      deleteForward()
+      report.push(`deleteForward=${panel.input === '中文测试!'}`)
+      panel.input = '这是一段要折行的长文字，用来验证光标定位在行中间时的行为是否正确。'
+      panel.caret = 26
+      panel.selAnchor = -1
+      panel.inputFocused = true
+      answerWindow.repaint()
+      const layout = panel.inputLayout
+      report.push(`layout=${layout !== null && layout !== undefined && layout.lines.length > 1}`)
+      if (layout) {
+        const line = layout.lines[0]
+        const mid = Math.round((line.start + line.end) / 2)
+        const x = layout.textLeft + (line.offsets[mid - line.start] ?? 0) + 1
+        const y = layout.textTop + Math.floor(layout.lineHeight / 2)
+        const hit = inputCaretFromPoint({ x, y })
+        report.push(`hitTest=${hit === mid}(${hit}/${mid})`)
+        panel.caret = mid
+        moveCaretVertically(1, false)
+        report.push(`down=${panel.caret > line.end}(${panel.caret})`)
+        const second = layout.lines[1]
+        report.push(`line2=${second.start}<${panel.caret}<${second.end}`)
+      }
+      log(`selftest: edit ${report.join(' ')}`)
+    }, at(9000))
   }
   if (process.env.DSH_QA_SELFTEST_MINIMIZE !== undefined) {
     setTimeout(() => {
       minimizePanel()
       log('selftest: minimized')
-    }, 12000)
+    }, at(12000))
     setTimeout(() => {
       restorePanel()
       log('selftest: restored')
-    }, 15000)
+    }, at(15000))
   }
 }
 
@@ -1112,6 +1516,7 @@ function releaseStuckDrag() {
 }
 
 let lastTick = Date.now()
+let gestureActive = true
 
 /**
  * 调试/维护钩子：如果 %TEMP%\dsh-quick-ask-ask.txt 存在，就读出内容、删掉文件。
@@ -1166,7 +1571,22 @@ function checkAskTrigger() {
 
 await runLoop(kit, async () => {
   const now = Date.now()
-  if (!panel.visible) gesture.tick()
+  // 面板可见时暂停划词检测（避免在面板上拖拽/选字时误触发）。
+  // 但**收进任务栏之后必须恢复**：minimizePanel() 不动 panel.visible，
+  // 而 panel.minimized / answerWindow.isMinimized 这两本 JS 侧的账都不可靠
+  // —— 最小化时窗口过程收不到 WM_SIZE(SIZE_MINIMIZED)（实测），两本账都还是
+  // false。所以再问系统一次 IsIconic：它是唯一准确反映「窗口真缩在任务栏里」
+  // 的判据（实测显示时 false、最小化后 true）。
+  const iconic = Boolean(api.IsIconic(answerWindow.hwnd))
+  const active = !panel.visible || panel.minimized || iconic
+  if (active !== gestureActive) {
+    gestureActive = active
+    log(
+      `selection detection ${active ? 'resumed' : 'suspended'} ` +
+        `(visible=${panel.visible} min=${panel.minimized} iconic=${iconic})`,
+    )
+  }
+  if (active) gesture.tick()
   checkAskTrigger()
   checkToolbarDismissal()
   releaseStuckDrag()

@@ -260,6 +260,7 @@ export function createApi() {
     ),
     GetClassNameW: user32.func('int __stdcall GetClassNameW(void *hWnd, _Out_ uint16_t *name, int maxCount)'),
     IsWindowVisible: user32.func('bool __stdcall IsWindowVisible(void *hWnd)'),
+    IsIconic: user32.func('bool __stdcall IsIconic(void *hWnd)'),
     SetForegroundWindow: user32.func('bool __stdcall SetForegroundWindow(void *hWnd)'),
 
     // WNDCLASSEX 按值传：Win64 ABI 下大结构体本来就是「隐藏指针」传参，

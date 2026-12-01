@@ -106,9 +106,13 @@ plugin_manager(action="set_plugin", target="include:dsh-quick-ask", enabled=true
 - 独立测试台（假宿主，不起 DSH 也能看到界面）：`tools\run-dev.cmd`。
 - 自测钩子（环境变量）：
   - `DSH_QA_SELFTEST=1` —— 走一遍划词→提问→回答。
+  - `DSH_QA_SELFTEST_TOOLBAR=1` —— 只弹工具条，不自动点下去（截工具条用）。
   - `DSH_QA_SELFTEST_FOCUS=1` —— 面板弹出后自动聚焦追问框。
+  - `DSH_QA_SELFTEST_INPUT=1` —— 往输入框填一段会折行的长文本（光标在中间 + 有选区），不提交。
+  - `DSH_QA_SELFTEST_EDIT=1` —— 纯逻辑自测：插入/中间插入/删选区/删右侧/点击反查/上下移行，结果打到日志。
   - `DSH_QA_SELFTEST_FOLLOWUP=1` —— 面板弹出后自动提交一次追问。
   - `DSH_QA_SELFTEST_MINIMIZE=1` —— 12 秒后最小化到任务栏，15 秒后恢复。
+  - `DSH_QA_SELFTEST_DELAY_MS=<ms>` —— 把 3 秒那一档整体压小，后面几档按比例提前。
   - `DSH_QA_LIFETIME_MS=<ms>` —— 到点自动退出。
 - 语法检查输出 `$LASTEXITCODE` 要用 `cmd /c "set ELECTRON_RUN_AS_NODE=1 && ..."` 跑，
   直接在 pwsh 里跑拿到的 `$LASTEXITCODE` 是空的。
@@ -132,11 +136,19 @@ plugin_manager(action="set_plugin", target="include:dsh-quick-ask", enabled=true
   就再也缩不回去了。`render()` 开头要判断 `state.minimized` 直接返回。
 - **分层窗口恢复后必须重推一帧。** 最小化 → 恢复时，屏幕上的像素要重新
   `UpdateLayeredWindow` 推一次，否则窗口是空的。
+- **光标不要用 `MoveToEx` / `LineTo` 画。** 在这块分层 DIB 上画出来的线肉眼几乎
+  看不见（笔宽和端点还会偏移），实测像素采样都找不到。用 `fill()` 铺一条 2px 宽的
+  矩形最稳。
+- **深色底上对比度要单独挑。** `THEME.selectionBg` 那种深灰压在聚焦态的深蓝输入
+  框底上根本分辨不出来，输入框选区单独用了 `THEME.inputSelectionBg`（偏蓝）。
+- **输入框是多行的，位置要从 `state.inputLayout` 反查。** `wrapInputText()` 每帧
+  把 `{lines, lineHeight, textTop, textLeft, maxWidth, visibleLines, scroll}` 写回
+  `state.inputLayout`；鼠标点击换算成字符下标要用它，别自己再量一遍。
 - `.ps1` 文件纯 ASCII（见硬约束 3）。
 
 ## 当前分支
 
-- `master` —— 已发布的功能（最新 tag `v0.5.0`）。
+- `master` —— 已发布的功能（最新 tag `v0.6.0`）。
 - 功能开发走临时分支，做完 `--no-ff` 合并回 master，再按规约定版本号、打 tag。
 
 ## 本 profile 的两个坑

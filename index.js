@@ -427,8 +427,9 @@ export function apply(ctx, config = {}) {
       const requestId = typeof message.requestId === 'string' ? message.requestId : randomUUID()
       const question = typeof message.question === 'string' ? message.question : ''
       const reuseSessionId = typeof message.sessionId === 'string' ? message.sessionId : ''
+      const fromSelection = message.fromSelection === true
       try {
-        await runTurn(requestId, text, question, reuseSessionId, socket)
+        await runTurn(requestId, text, question, reuseSessionId, socket, fromSelection)
       } catch (error) {
         warn('turn failed', error)
         send(socket, {
@@ -498,7 +499,7 @@ export function apply(ctx, config = {}) {
     /**
      * 跑一轮：追问复用原会话，新的划词开一条新会话。
      */
-    async function runTurn(requestId, text, question, reuseSessionId, socket) {
+    async function runTurn(requestId, text, question, reuseSessionId, socket, fromSelection = false) {
       let entry = reuseSessionId === '' ? undefined : sessions.get(reuseSessionId)
       let sessionId
       /** 这是本次会话的第几次提问（1 = 首问，2+ = 追问）。 */
@@ -613,7 +614,7 @@ export function apply(ctx, config = {}) {
 
       turns.set(requestId, { socket, dispose })
 
-      agent.followup(createUserMessage(buildPrompt(text, question, followupIndex > 0, followupIndex)))
+      agent.followup(createUserMessage(buildPrompt(text, question, followupIndex > 0, followupIndex, fromSelection)))
 
       // 等整轮真正结束：agent 回到 idle。
       void finishWhenIdle()
@@ -727,10 +728,18 @@ function lastAssistantText(agent, fromSeq, fromMessageIndex) {
  *   - 之后的每一条追问
  *   - 以及它们各自的回答
  */
-function buildPrompt(selection, question, followup = false, followupIndex = 0) {
+function buildPrompt(selection, question, followup = false, followupIndex = 0, fromSelection = false) {
   const ask = question.trim()
   if (followup) {
     const label = followupIndex > 1 ? `追问 ${followupIndex}` : '追问'
+    if (fromSelection) {
+      // 工具条上的「追问」：用户又划了一段文字接在上一轮对话后面，
+      // 没有额外打字，所以措辞要说清「这是新划的一段」，不能写成「同一段选区」。
+      const head = `用户又划出了下面这段文字，请在之前对话的基础上继续解答${
+        followupIndex > 1 ? `（这是第 ${followupIndex} 次追问）` : ''
+      }。如果这段文字与之前的选区有关，请说明它们的关系。`
+      return `## ${label}\n\n${head}\n\n<selection>\n${selection}\n</selection>`
+    }
     const head =
       ask === ''
         ? `用户在同一段选区上继续${followupIndex > 1 ? `发出了第 ${followupIndex} 次` : ''}追问，没有附加问题。请在上一轮回答的基础上继续补充说明。`

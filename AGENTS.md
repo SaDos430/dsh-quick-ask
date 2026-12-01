@@ -94,6 +94,15 @@ plugin_manager(action="set_plugin", target="include:dsh-quick-ask", enabled=true
 - 重载后伴生进程会重新起来：
   `Get-CimInstance Win32_Process | Where-Object { $_.CommandLine -match 'companion\\main\.mjs' }`
   应该能看到新的 `DeepSeek Harness.exe` 进程。
+- **但重载不会重新执行 `index.js`（宿主侧）。** DSH 把插件模块按 URL 缓存了，
+  `set_plugin` 只是 dispose + 重新 `apply()`，模块顶层的常量（比如
+  `PLUGIN_VERSION`）仍然是旧值。实测：`package.json` 改成 0.6.0 并提交后重载，
+  新起的伴生进程日志前缀依旧是 `[quick-ask@0.5.0]`（版本号是宿主通过
+  `DSH_QA_VERSION` 传给伴生进程的）。
+  所以判断「`index.js` 的改动有没有生效」不能只看 `application: applied`，
+  要看日志前缀里的版本号有没有跟着变；**`index.js` 的改动要重启 DSH 才生效**，
+  这一步得问用户（会关掉当前所有会话窗口）。
+  改 `companion/*.mjs` 则只要它重启过就是新的（可以用进程创建时间核对）。
 
 ### 其它
 

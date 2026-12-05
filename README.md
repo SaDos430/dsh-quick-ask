@@ -7,9 +7,9 @@
 
 ## 状态
 
-- 已装进 desktop profile（`link:` 方式安装，仓库即运行代码）。
-- 仅支持 **Windows**（整套实现是 Win32）。
-- 改完代码要在插件页把 `dsh-quick-ask` **关掉再打开**才生效（HMR root 为空，存文件不会热载）。
+- 面向使用者的版本，Windows 专用（整套实现是 Win32）。
+- 需要一个已经能正常跑起来的 [DSH](https://github.com/deepseek-ai) 安装。
+- 插件本身零运行时依赖，以 `link:` 方式装进 profile 即可（见 [安装](#安装)）。
 
 ## 目标
 
@@ -142,15 +142,23 @@ Notion 一键入库、真正的公式排版（MathJax 级）、macOS。
 
 ## 安装
 
+DSH 的插件是以包的形式装进 profile 的。把仓库克隆下来，然后：
+
 ```powershell
-# 以 link: 方式装进 profile
+git clone https://github.com/SaDos430/dsh-quick-ask.git
+cd dsh-quick-ask
 pnpm add --link "C:\path\to\dsh-quick-ask"
 ```
 
-装进 `C:\Users\<user>\.dsh\profiles\desktop`。
+`link:` 装进 `C:\Users\<user>\.dsh\profiles\desktop`（或你正在用的那个 profile）。
+
+装完之后在 DSH 的插件页里把 `dsh-quick-ask` 打开。
 
 > **插件是 `link:` 装的，工作树就是正在跑的代码。** 工作树一坏插件就坏，
 > 所以改动要及时提交。
+
+> **改完代码要在插件页把 `dsh-quick-ask` 关掉再打开才生效**（HMR root 为空，
+> 存文件不会热载）。
 
 ## 目录
 

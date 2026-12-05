@@ -6,6 +6,15 @@
   "type": "module",
   "main": "index.js",
   "license": "MIT",
+  "author": "SaDos430",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/SaDos430/dsh-quick-ask.git"
+  },
+  "bugs": {
+    "url": "https://github.com/SaDos430/dsh-quick-ask/issues"
+  },
+  "homepage": "https://github.com/SaDos430/dsh-quick-ask#readme",
   "exports": {
     ".": "./index.js",
     "./locale/*.json": "./locale/*.json",

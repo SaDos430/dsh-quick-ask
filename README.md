@@ -8,7 +8,7 @@
 ## 状态
 
 - 面向使用者的版本，Windows 专用（整套实现是 Win32）。
-- 需要一个已经能正常跑起来的 [DSH](https://github.com/deepseek-ai) 安装。
+- 需要一个已经能正常跑起来的 DeepSeek Harness（DSH）安装。
 - 插件本身零运行时依赖，以 `link:` 方式装进 profile 即可（见 [安装](#安装)）。
 
 ## 目标

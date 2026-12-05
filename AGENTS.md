@@ -106,11 +106,14 @@ plugin_manager(action="set_plugin", target="include:dsh-quick-ask", enabled=true
 
 ### 其它
 
-- DSH 安装目录：`D:\DSH\DeepSeek Harness.exe`，`app.asar` 在 `D:\DSH\resources\app.asar`。
+- DSH 安装目录：用 `DSH_APP_DIR` 指定（`tools\dsh-path.mjs` 统一解析）。
+  优先级 `DSH_APP_DIR` → `DSH_NODE_EXECUTABLE` 的上级目录 → 退回 `D:\DSH`。
+  `app.asar` 在 `<安装目录>\resources\app.asar`。
+  **别用 `DSH_HOME`** —— DSH 自己已经占了那个名字，它指向 `~\.dsh` 配置目录。
 - 语法检查（需 `ELECTRON_RUN_AS_NODE=1`）：
   ```powershell
   $env:ELECTRON_RUN_AS_NODE='1'
-  & 'D:\DSH\DeepSeek Harness.exe' --check companion\paint.mjs
+  & "$env:DSH_NODE_EXECUTABLE" --check companion\paint.mjs
   ```
 - 独立测试台（假宿主，不起 DSH 也能看到界面）：`tools\run-dev.cmd`。
 - 自测钩子（环境变量）：

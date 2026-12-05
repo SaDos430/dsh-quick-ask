@@ -39,7 +39,7 @@
 | 最小化 | 头部「—」把面板收进任务栏；点任务栏按钮即可恢复，上一次的提问和回答都还在 |
 | 会话清理 | 关闭面板**不**删会话；等到下一次划词询问时才把旧的、未保存的会话删掉 |
 | 「保留」 | 不 dispose、不删会话文件，所以会话留在侧栏里可见 |
-| 维护通道 | 伴生进程通过 `%TEMP%` 触发文件把维护指令转给宿主（开发用） |
+| 维护通道 | 伴生进程通过临时目录的触发文件把维护指令转给宿主（开发用，默认关闭，需 `DSH_QA_ADMIN=1`） |
 
 ### 对话是怎么分段的
 
@@ -194,6 +194,15 @@ tools\node.cmd tools\asar-grep.mjs dsh-command-compact
 tools\node.cmd tools\asar-cat.mjs <path-in-asar>
 ```
 
+> 工具需要知道 DSH 装在哪。默认从 `DSH_NODE_EXECUTABLE` 的上级目录推断
+> （在 DSH 自己的终端里跑就会自动可用），也可以显式指定：
+>
+> ```powershell
+> $env:DSH_APP_DIR = 'C:\Program Files\DSH'
+> ```
+>
+> 注意别用 `DSH_HOME` —— DSH 自己已经占了那个名字，它指向 `~\.dsh` 配置目录。
+
 日志：
 
 - 宿主侧：`%TEMP%\dsh-quick-ask-host.log`
@@ -218,16 +227,15 @@ tools\node.cmd tools\asar-cat.mjs <path-in-asar>
 - **管理员权限的应用读不到**：非提权进程对提权窗口没有 UIA 访问权。
 - **剪贴板兜底会短暂占用剪贴板**：只在 UIA 失败时触发。
 - **公式不排版**：只做行级 Markdown，`$...$` 会显示成源码。
-- **原生 `/compact` 在本 profile 被禁用**：billion-context 的 gate 把
+- **原生 `/compact` 在某些 profile 被禁用**：billion-context 的 gate 会把
   `dsh-command-compact` / `dsh-compaction-basic` 置为 `disabled:true`，
   实际的上下文压缩由 billion-context 的 compress 工具完成。
   compaction 服务住在 agent preset 的隔离作用域（`isolate: { compaction: true }`）里，
   宿主层 `ctx.get('compaction')` 与 `agent.ctx.get('compaction')` 都是 `undefined`。
-- **维护通道目前没有开关**：它读 `%TEMP%\dsh-quick-ask-ask.txt`，
-  任何本机进程都能写这个文件来触发 `compact` / `handoff` 指令。
-  正式发布前必须加上 `DSH_QA_ADMIN === '1'` 环境变量开关，
-  并把路径换成 `os.tmpdir()`（现在已经是 `os.tmpdir()`，
-  但触发文件本身仍然任何进程可写）。
+- **维护通道默认关闭**：它读临时目录里的 `dsh-quick-ask-ask.txt`，
+  任何本机进程都能写这个文件。所以伴生进程和宿主**两层**都要求
+  `DSH_QA_ADMIN=1` 才会接受 JSON 指令（路径用 `os.tmpdir()`，不是字面量
+  `%TEMP%`）。没设这个变量时触发文件会被直接忽略。
 
 ## 参考来源
 

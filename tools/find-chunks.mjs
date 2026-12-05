@@ -2,13 +2,15 @@
  * 在 app.asar 里做有界检索：找 assistant-stream 的 chunk 词汇表。
  *
  * ASAR 只能由带 ASAR 感知的运行时读取，所以必须用 Electron-as-node 执行。
- * 用法：ELECTRON_RUN_AS_NODE=1 "D:\DSH\DeepSeek Harness.exe" tools\find-chunks.mjs <term>
+ * 用法：ELECTRON_RUN_AS_NODE=1 "DeepSeek Harness.exe" tools\find-chunks.mjs <term>
  */
 
 import fs from 'node:fs'
 import path from 'node:path'
 
-const ROOT = 'D:\\DSH\\resources\\app.asar\\dsh\\node_modules\\@deepseek-ai'
+import { ASAR_OFFICIAL } from './dsh-path.mjs'
+
+const ROOT = ASAR_OFFICIAL
 const MAX_SIZE = 1024 * 1024
 const MAX_MATCHES = 25
 

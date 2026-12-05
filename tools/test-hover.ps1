@@ -37,6 +37,9 @@ $root = Split-Path -Parent $PSScriptRoot
 $out = Join-Path $env:TEMP "qa-hover"
 New-Item -ItemType Directory -Force -Path $out | Out-Null
 
+# DSH install dir: DSH_APP_DIR if set, otherwise the common default.
+$dshHome = if ($env:DSH_APP_DIR) { $env:DSH_APP_DIR } else { 'D:\DSH' }
+
 # Physical layout produced by the selftest fixture (see main.mjs):
 #   toolbar at (570,290) 155x45
 #   panel   at (300,292) 575x425
@@ -47,14 +50,14 @@ $input   = @{ X = 400; Y = 690 }
 $away    = @{ X = 80; Y = 980 }
 
 $job = Start-Job -ScriptBlock {
-  param($r)
+  param($r, $dshHome)
   $env:ELECTRON_RUN_AS_NODE = '1'
-  $env:DSH_QA_HOST_ENTRY = 'D:\DSH\resources\app.asar\dsh\node_modules\@deepseek-ai\dsh\lib\bin.js'
+  $env:DSH_QA_HOST_ENTRY = "$dshHome\resources\app.asar\dsh\node_modules\@deepseek-ai\dsh\lib\bin.js"
   $env:DSH_QA_SELFTEST = '1'
   $env:DSH_QA_LIFETIME_MS = '26000'
   Set-Location $r
-  & "D:\DSH\DeepSeek Harness.exe" "companion\devhost.mjs" 2>&1 | Out-File (Join-Path $env:TEMP 'qa-verify.log') -Encoding UTF8
-} -ArgumentList $root
+  & "$dshHome\DeepSeek Harness.exe" "companion\devhost.mjs" 2>&1 | Out-File (Join-Path $env:TEMP 'qa-verify.log') -Encoding UTF8
+} -ArgumentList $root, $dshHome
 
 function Shot([string]$name) {
   & powershell.exe -NoProfile -ExecutionPolicy Bypass -File (Join-Path $PSScriptRoot 'screenshot.ps1') (Join-Path $out "$name.png") | Out-Null

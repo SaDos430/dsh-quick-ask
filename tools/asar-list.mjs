@@ -6,7 +6,8 @@
 import fs from 'node:fs'
 import path from 'node:path'
 
-const ASAR = 'D:\\DSH\\resources\\app.asar'
+import { ASAR } from './dsh-path.mjs'
+
 const filter = process.argv[2] ?? ''
 const limit = Number(process.argv[3] ?? 200)
 

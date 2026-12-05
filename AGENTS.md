@@ -59,9 +59,9 @@ git tag -a v0.4.0 -m "把对话拆成逐回合的独立对话框"
 
 ## 仓库事实
 
-- 仓库：`C:\Users\陈梓彬\Desktop\DSH\dsh-quick-ask`（git，`master` 分支）。
+- 仓库：本仓库根目录（git，`master` 分支）。
 - 安装方式：`link:` 装进 desktop profile
-  （`C:\Users\陈梓彬\.dsh\profiles\desktop`）—— **工作树就是正在跑的代码**，
+  （`~/.dsh/profiles/desktop`）—— **工作树就是正在跑的代码**，
   改动要及时提交。
 - **改完代码要重载插件才生效**（HMR root 为空，存文件不会热载）。
   agent **可以自己完成这一步**：用 `plugin_manager` 把 `include:dsh-quick-ask`

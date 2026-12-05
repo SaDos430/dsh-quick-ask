@@ -10,9 +10,11 @@
 import fs from 'node:fs'
 import path from 'node:path'
 
+import { ASAR_DSH, ASAR_OFFICIAL, relativeToAsarDsh } from './dsh-path.mjs'
+
 const ROOTS = [
-  'D:\\DSH\\resources\\app.asar\\dsh\\packages',
-  'D:\\DSH\\resources\\app.asar\\dsh\\node_modules\\@deepseek-ai',
+  path.join(ASAR_DSH, 'packages'),
+  ASAR_OFFICIAL,
 ]
 const MAX_SIZE = 1024 * 1024
 const MAX_FILES = 40
@@ -67,7 +69,7 @@ for (const root of ROOTS) {
       hits.push(`  ${i + 1}: ${lines[i].trim().slice(0, 200)}`)
     }
     if (hits.length === 0) continue
-    console.log(`### ${file.replace('D:\\DSH\\resources\\app.asar\\dsh\\', '')}`)
+    console.log(`### ${relativeToAsarDsh(file)}`)
     for (const hit of hits) console.log(hit)
     shown += 1
   }

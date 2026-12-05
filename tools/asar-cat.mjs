@@ -6,7 +6,9 @@
 import fs from 'node:fs'
 import path from 'node:path'
 
-const ROOT = 'D:\\DSH\\resources\\app.asar\\dsh'
+import { ASAR_DSH } from './dsh-path.mjs'
+
+const ROOT = ASAR_DSH
 const rel = process.argv[2]
 if (!rel) {
   console.error('usage: asar-cat.mjs <relative path under asar\\dsh> [out path]')

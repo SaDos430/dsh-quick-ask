@@ -6,7 +6,9 @@
 import fs from 'node:fs'
 import path from 'node:path'
 
-const ROOT = 'D:\\DSH\\resources\\app.asar\\dsh\\node_modules\\@deepseek-ai'
+import { ASAR_OFFICIAL } from './dsh-path.mjs'
+
+const ROOT = ASAR_OFFICIAL
 const file = path.join(ROOT, process.argv[2])
 const name = process.argv[3] ?? 'Session'
 

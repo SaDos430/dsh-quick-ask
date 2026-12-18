@@ -114,6 +114,7 @@ export function createWindowKit(api) {
    * @param {(ctx: any) => void} options.onPaint 在 WM_PAINT 里画
    * @param {(point: {x:number,y:number}) => number} [options.onHitTest] 返回命中码
    * @param {(point: {x:number,y:number}) => void} [options.onClick]
+   * @param {(point: {x:number,y:number}) => void} [options.onRightClick]
    * @param {(delta: number) => void} [options.onWheel]
    * @param {(key: number) => void} [options.onKey]
    */
@@ -190,6 +191,7 @@ export function createWindowKit(api) {
       onPaint: options.onPaint ?? (() => {}),
       onHitTest: options.onHitTest,
       onClick: options.onClick,
+      onRightClick: options.onRightClick,
       onDown: options.onDown,
       onMouseMove: options.onMouseMove,
       onMouseLeave: options.onMouseLeave,
@@ -375,6 +377,11 @@ export function createWindowKit(api) {
           case api.WM_LBUTTONUP: {
             const point = decodeLParamPoint(lParam)
             state.onClick?.(point)
+            return 0
+          }
+          case api.WM_RBUTTONUP: {
+            // 右键：截图时用来取消（微信/QQ 的截图也是右键取消）。
+            state.onRightClick?.(decodeLParamPoint(lParam))
             return 0
           }
           case api.WM_MOUSEWHEEL: {

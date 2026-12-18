@@ -181,6 +181,9 @@ export function createApi() {
     WM_NCLBUTTONDOWN: 0x00A1,
     WM_LBUTTONUP: 0x0202,
     WM_LBUTTONDOWN: 0x0201,
+    /** 右键按下 / 松开：截图时用来取消。 */
+    WM_RBUTTONDOWN: 0x0204,
+    WM_RBUTTONUP: 0x0205,
     WM_MOUSEMOVE: 0x0200,
     WM_MOUSELEAVE: 0x02A3,
     WM_SETCURSOR: 0x0020,
@@ -236,6 +239,16 @@ export function createApi() {
     DIB_RGB_COLORS: 0,
     SRCCOPY: 0x00CC0020,
     WM_ENABLE: 0x000A,
+    /** GetStockObject：透明画刷，画矩形时只描边不填充。 */
+    NULL_BRUSH: 5,
+    /** LoadCursorW：十字光标（截图用）。 */
+    IDC_CROSS: 32651,
+
+    // ---- 虚拟屏幕（多显示器合并）----
+    SM_XVIRTUALSCREEN: 76,
+    SM_YVIRTUALSCREEN: 77,
+    SM_CXVIRTUALSCREEN: 78,
+    SM_CYVIRTUALSCREEN: 79,
 
     // ---- 键盘 ----
     VK_LBUTTON: 0x01,
@@ -359,6 +372,13 @@ export function createApi() {
     ),
     SetWindowRgn: user32.func('int __stdcall SetWindowRgn(void *hWnd, void *region, bool redraw)'),
     GetDpiForWindow: user32.func('uint32 __stdcall GetDpiForWindow(void *hWnd)'),
+
+    // ---- 截图 ----
+    BitBlt: gdi32.func(
+      'bool __stdcall BitBlt(void *hdcDest, int32_t xDest, int32_t yDest, int32_t wDest, int32_t hDest,' +
+        ' void *hdcSrc, int32_t xSrc, int32_t ySrc, uint32 rop)',
+    ),
+    // 整屏像素搬进原生内存靠 koffi 的 encode（收 Uint8Array），不用 RtlMoveMemory。
 
     GlobalAlloc: kernel32.func('void* __stdcall GlobalAlloc(uint32 flags, uintptr bytes)'),
     GlobalLock: kernel32.func('void* __stdcall GlobalLock(void *handle)'),

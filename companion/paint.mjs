@@ -244,7 +244,7 @@ function measureHeight(api, hdc, font, text, width, format) {
 
 /** 工具条本身就是那颗「纯黑胶囊」：窗口大小 = 胶囊大小。 */
 export const TOOLBAR_HEIGHT = 36
-export const TOOLBAR_WIDTH = 196
+export const TOOLBAR_WIDTH = 236
 
 export function layoutToolbar(scale) {
   const height = Math.round(TOOLBAR_HEIGHT * scale)
@@ -260,36 +260,50 @@ export function layoutToolbar(scale) {
 }
 
 /**
- * 工具条内部的两段几何。
+ * 工具条内部的三段几何。
  *
- *   [ 发给 Agent | 追问 ]
+ *   [ 发给 Agent | 追问 | 截图 ]
  *
- * `divider.x` 是中间那条竖线的位置；左边一段是主操作，右边一段是追问。
+ * `dividers[i].x` 是那条竖线的位置；左边一段是主操作，右边是追问，最右是截图。
+ * 文字框会在分隔线两侧各留 2px，避免字贴着线。
  */
 export function toolbarGeometry(scale, width, height) {
   const layout = layoutToolbar(scale)
-  // 分隔线放在 62% 处：「发给 Agent」比「追问」长得多。
-  const dividerX = Math.round(width * 0.62)
   const half = Math.max(1, Math.round(layout.dividerWidth / 2))
   const gap = Math.round(height * 0.26)
+  const usable = width - layout.pad * 2
+  // 主操作占一半，剩下的均分给「追问」和「截图」。
+  const primaryWidth = Math.round(usable * 0.5)
+  const rest = usable - primaryWidth
+  const secondaryWidth = Math.round(rest / 2)
+  const tertiaryWidth = rest - secondaryWidth
+  const divider1X = layout.pad + primaryWidth
+  const divider2X = divider1X + secondaryWidth
+  const inset = half * 2
   return {
-    primary: { left: layout.pad, top: 0, right: dividerX - half * 2, bottom: height },
-    divider: { x: dividerX, top: gap, bottom: height - gap },
-    secondary: { left: dividerX + half * 2, top: 0, right: width - layout.pad, bottom: height },
+    primary: { left: layout.pad, top: 0, right: divider1X - inset, bottom: height },
+    divider1: { x: divider1X, top: gap, bottom: height - gap },
+    secondary: { left: divider1X + inset, top: 0, right: divider2X - inset, bottom: height },
+    divider2: { x: divider2X, top: gap, bottom: height - gap },
+    tertiary: { left: divider2X + inset, top: 0, right: width - layout.pad, bottom: height },
   }
 }
 
-/** 工具条命中：返回 'primary'（发给 Agent）或 'secondary'（追问）。 */
+/**
+ * 工具条命中：返回 'primary'（发给 Agent）、'secondary'（追问）或 'tertiary'（截图）。
+ */
 export function toolbarHitTest(scale, width, height, point) {
   const geometry = toolbarGeometry(scale, width, height)
-  return point.x < geometry.divider.x ? 'primary' : 'secondary'
+  if (point.x < geometry.divider1.x) return 'primary'
+  if (point.x < geometry.divider2.x) return 'secondary'
+  return 'tertiary'
 }
 
 export function drawToolbar(api, hdc, { width, height, scale, fonts, hover, followupEnabled = true }) {
   const layout = layoutToolbar(scale)
   const geometry = toolbarGeometry(scale, width, height)
   const inset = Math.max(1, Math.round(scale))
-  const active = hover === 'primary' || hover === 'secondary'
+  const active = hover === 'primary' || hover === 'secondary' || hover === 'tertiary'
   // 先用边框色铺满整窗：窗口的 alpha 遮罩会把四角圆掉，露出来的这一圈就是描边。
   fill(
     api,
@@ -308,7 +322,8 @@ export function drawToolbar(api, hdc, { width, height, scale, fonts, hover, foll
   // 悬停的那一段盖一个内缩的圆角块：胶囊太小，只有这一块能明确回答
   // 「我点的是左半边还是右半边」。
   if (active) {
-    const segment = hover === 'primary' ? geometry.primary : geometry.secondary
+    const segment =
+      hover === 'primary' ? geometry.primary : hover === 'secondary' ? geometry.secondary : geometry.tertiary
     const blockInset = Math.round(4 * scale)
     fillRound(
       api,
@@ -323,11 +338,13 @@ export function drawToolbar(api, hdc, { width, height, scale, fonts, hover, foll
       THEME.bgHover,
     )
   }
-  // 中间那条分隔竖线。
+  // 两条分隔竖线。
   const pen = api.CreatePen(0 /* PS_SOLID */, layout.dividerWidth, THEME.borderDim)
   const oldPen = api.SelectObject(hdc, pen)
-  api.MoveToEx(hdc, geometry.divider.x, geometry.divider.top, null)
-  api.LineTo(hdc, geometry.divider.x, geometry.divider.bottom)
+  for (const divider of [geometry.divider1, geometry.divider2]) {
+    api.MoveToEx(hdc, divider.x, divider.top, null)
+    api.LineTo(hdc, divider.x, divider.bottom)
+  }
   api.SelectObject(hdc, oldPen)
   api.DeleteObject(pen)
 
@@ -349,6 +366,15 @@ export function drawToolbar(api, hdc, { width, height, scale, fonts, hover, foll
     geometry.secondary,
     // 没有活着的会话时「追问」点不动，用灰字说清楚，别让人以为点了没反应。
     followupEnabled ? THEME.text : THEME.muted,
+    api.DT_CENTER | api.DT_VCENTER | api.DT_SINGLELINE | api.DT_NOPREFIX,
+  )
+  drawText(
+    api,
+    hdc,
+    font,
+    '截图',
+    geometry.tertiary,
+    THEME.text,
     api.DT_CENTER | api.DT_VCENTER | api.DT_SINGLELINE | api.DT_NOPREFIX,
   )
 }

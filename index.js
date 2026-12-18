@@ -236,7 +236,8 @@ export function apply(ctx, config = {}) {
      * 免得哪天伴生进程的开关被绕过。
      */
     async function handleAdmin(message) {
-      if (process.env.DSH_QA_ADMIN !== '1') {
+      // 用 trim 再比：cmd 的 `set X=1 && ...` 会把空格留在值里（变成 "1 "）。
+      if (String(process.env.DSH_QA_ADMIN ?? '').trim() !== '1') {
         warn('admin channel is disabled (set DSH_QA_ADMIN=1 to enable)')
         return
       }
@@ -423,13 +424,18 @@ export function apply(ctx, config = {}) {
       }
       if (message?.type !== 'ask') return
       const text = typeof message.text === 'string' ? message.text : ''
-      if (text.trim() === '') return
+      // 截图走同一条 'ask' 通道，只是多带一张图（base64 PNG）。
+      const image = normalizeImage(message.image)
+      if (message.image !== undefined && message.image !== null && image === null) {
+        warn('截图数据不合法（media type 或 base64），已丢弃')
+      }
+      if (text.trim() === '' && image === null) return
       const requestId = typeof message.requestId === 'string' ? message.requestId : randomUUID()
       const question = typeof message.question === 'string' ? message.question : ''
       const reuseSessionId = typeof message.sessionId === 'string' ? message.sessionId : ''
       const fromSelection = message.fromSelection === true
       try {
-        await runTurn(requestId, text, question, reuseSessionId, socket, fromSelection)
+        await runTurn(requestId, text, question, reuseSessionId, socket, fromSelection, image)
       } catch (error) {
         warn('turn failed', error)
         send(socket, {
@@ -498,8 +504,10 @@ export function apply(ctx, config = {}) {
 
     /**
      * 跑一轮：追问复用原会话，新的划词开一条新会话。
+     *
+     * `image` 非空时这一轮带一张截图（走 DSH 的附件服务入档，见 buildUserMessage）。
      */
-    async function runTurn(requestId, text, question, reuseSessionId, socket, fromSelection = false) {
+    async function runTurn(requestId, text, question, reuseSessionId, socket, fromSelection = false, image = null) {
       let entry = reuseSessionId === '' ? undefined : sessions.get(reuseSessionId)
       let sessionId
       /** 这是本次会话的第几次提问（1 = 首问，2+ = 追问）。 */
@@ -614,7 +622,8 @@ export function apply(ctx, config = {}) {
 
       turns.set(requestId, { socket, dispose })
 
-      agent.followup(createUserMessage(buildPrompt(text, question, followupIndex > 0, followupIndex, fromSelection)))
+      const prompt = buildPrompt(text, question, followupIndex > 0, followupIndex, fromSelection, image)
+      agent.followup(await buildUserMessage(ctx, agent, prompt, image))
 
       // 等整轮真正结束：agent 回到 idle。
       void finishWhenIdle()
@@ -728,8 +737,18 @@ function lastAssistantText(agent, fromSeq, fromMessageIndex) {
  *   - 之后的每一条追问
  *   - 以及它们各自的回答
  */
-function buildPrompt(selection, question, followup = false, followupIndex = 0, fromSelection = false) {
+function buildPrompt(selection, question, followup = false, followupIndex = 0, fromSelection = false, image = null) {
   const ask = question.trim()
+  // 截图轮：选区文字只是补充说明，主要内容是那张图。
+  if (image !== null) {
+    const size = image.width > 0 && image.height > 0 ? `（${image.width}×${image.height} 像素）` : ''
+    const head =
+      ask === ''
+        ? `用户截取了一张屏幕图片${size}。请说明这张图里是什么、有哪些值得注意的内容。`
+        : `用户截取了一张屏幕图片${size}，并提出了这个问题。请结合图片回答。\n\n问题：${ask}`
+    const body = selection.trim() === '' ? '' : `\n\n<selection>\n${selection}\n</selection>`
+    return `## 提问\n\n${head}${body}`
+  }
   if (followup) {
     const label = followupIndex > 1 ? `追问 ${followupIndex}` : '追问'
     if (fromSelection) {
@@ -766,6 +785,86 @@ function createUserMessage(prompt) {
     content: Object.freeze([Object.freeze({ type: 'text', text: prompt })]),
     source: Object.freeze({ kind: 'user', rpcId: randomUUID() }),
   })
+}
+
+/**
+ * 校验伴生进程送来的截图数据，顺手把明显不合法的东西挡掉。
+ *
+ * media type 只认 DSH 附件服务支持的那几种（png / jpeg / webp / gif），
+ * base64 必须是**规范**形式——附件服务会拿
+ * `Buffer.from(data,'base64').toString('base64')` 回比，多一个换行都不行。
+ */
+function normalizeImage(raw) {
+  if (raw === null || typeof raw !== 'object') return null
+  const mediaType = typeof raw.mediaType === 'string' ? raw.mediaType : ''
+  if (!['image/png', 'image/jpeg', 'image/webp', 'image/gif'].includes(mediaType)) return null
+  const data = typeof raw.data === 'string' ? raw.data : ''
+  if (data === '') return null
+  if (Buffer.from(data, 'base64').toString('base64') !== data) return null
+  const width = Number.isFinite(Number(raw.width)) ? Number(raw.width) : 0
+  const height = Number.isFinite(Number(raw.height)) ? Number(raw.height) : 0
+  return { mediaType, data, width, height }
+}
+
+/**
+ * 造这一轮要发给 agent 的 user 消息。
+ *
+ * 没有图片时就是一条纯文本消息。带图片时**不能**把 base64 直接塞进消息里：
+ * DSH 的图片走「附件服务」——先把图片入档，换成它认可的 attachment 引用，
+ * 模型那头才拿得到。官方会话控制器也是这么做的
+ * （`ctx.attachments.admitPromptContent()` + `createUserMessage({content})`）。
+ */
+async function buildUserMessage(ctx, agent, prompt, image) {
+  if (image === null) return createUserMessage(prompt)
+  const attachments = ctx.get?.('attachments')
+  if (attachments === undefined || typeof attachments.admitPromptContent !== 'function') {
+    throw new Error('这个 DSH 没有挂上附件服务，图片送不进去')
+  }
+  // 部署层面允许的 media type：附件服务自己也会拦，但这里先拦能给出人话。
+  const allowed = attachments.imageLimits?.mediaTypes
+  if (Array.isArray(allowed) && !allowed.includes(image.mediaType)) {
+    throw new Error(`这个 DSH 不接受 ${image.mediaType} 的图片`)
+  }
+  await assertModelAcceptsImages(ctx, agent)
+  const content = await attachments.admitPromptContent([
+    { type: 'text', text: prompt },
+    { type: 'image', mediaType: image.mediaType, data: image.data, name: 'screenshot.png' },
+  ])
+  return createUserMessageParts(content)
+}
+
+/** 造一条内容是「文字 + 图片引用」的消息（形状与官方 createUserMessage 一致）。 */
+function createUserMessageParts(content) {
+  return Object.freeze({
+    id: randomUUID(),
+    role: 'user',
+    content: Object.freeze(content.map((part) => Object.freeze(part))),
+    source: Object.freeze({ kind: 'user', rpcId: randomUUID() }),
+  })
+}
+
+/**
+ * 模型不支持图片输入时提前拦下来，给用户一句人话，
+ * 而不是让模型那头报一个看不懂的错。
+ *
+ * 官方会话控制器也是这么判的（`llm.resolveModelInfo()` + `inputModalities`）。
+ */
+async function assertModelAcceptsImages(ctx, agent) {
+  const current = agent?.model?.current?.()
+  if (current === undefined || current === null) return
+  const llm = ctx.get?.('llm')
+  if (llm === undefined || typeof llm.resolveModelInfo !== 'function') return
+  let model
+  try {
+    model = await llm.resolveModelInfo(current.provider, current.model)
+  } catch {
+    // 判定本身出错不算「模型不支持」，放行，让真正的入档步骤去报错。
+    return
+  }
+  const modalities = model?.inputModalities
+  if (Array.isArray(modalities) && !modalities.includes('image')) {
+    throw new Error(`模型 ${current.model} 不支持图片输入，换一个能看图的模型再试`)
+  }
 }
 
 /** 部署默认模型 route（agentDefaultModel 服务缺席时返回 undefined）。 */

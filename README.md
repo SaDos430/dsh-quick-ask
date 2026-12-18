@@ -18,14 +18,14 @@
 2. **一个动作**：工具条上只有「发给 Agent」，不做搜索/翻译。
 3. **独立小窗**：点击后弹出置顶小窗，选中文字作为问题发给 Agent，
    回答**流式**渲染在窗内；小窗可放大、可复制、可关闭、可继续追问。
-4. **简洁**：不做悬浮球、不做语音、不做截图、不做多轨 Agent。
+4. **简洁**：不做悬浮球、不做语音、不做多轨 Agent。
 
 ## 已实现
 
 | 能力 | 说明 |
 |---|---|
 | 划词手势 | 拖动 ≥5px，或双击 |
-| 工具条 | 胶囊按钮分两段：「发给 Agent」｜「追问」（中间竖线分隔）；点外面/按键/切窗口/超时自动收起 |
+| 工具条 | 胶囊按钮分三段：「发给 Agent」｜「追问」｜「截图」（竖线分隔）；点外面/按键/切窗口/超时自动收起 |
 | 取词 | UI Automation 读选区；失败时用剪贴板 Ctrl+C 兜底 |
 | 窗口 | 分层窗口（`WS_EX_LAYERED` + 32bpp ARGB DIB + `UpdateLayeredWindow`）+ 4×4 超采样圆角遮罩 + GDI+ 抗锯齿 + 预乘 alpha |
 | 面板交互 | 拖动、八向缩放、滚动条、滚轮、悬停反馈、手型光标 |
@@ -34,6 +34,7 @@
 | 输入反馈 | 悬停变 I 型光标；点击后蓝框高亮 + 2px I 型光标停在插入点，失去焦点自动熄灭 |
 | 对话区分 | 首问回答 / 我的追问 / 追问的回答各是一个独立对话框；DSH 对话历史里也按「提问 / 追问 N」分段 |
 | Markdown | 标题 / 列表 / 任务列表 / 引用 / 代码块 / 表格 / 行内样式；LaTeX 只做 Unicode 近似替换 |
+| 截图 | 工具条上点「截图」→ 胶囊收起、屏幕压暗 → **按住左键框选区域** → 松手截取 → 整块图片直接作为问题的一部分发给 Agent（不用自己上传） |
 | 表格 | 识别表头行（第一行 + `---` 分隔行），表头加粗并铺底色，列按内容对齐并逐列折行，行下画分隔线 |
 | 底部按钮 | 复制 / 保留 / 放大 / 关闭 |
 | 最小化 | 头部「—」把面板收进任务栏；点任务栏按钮即可恢复，上一次的提问和回答都还在 |
@@ -59,18 +60,47 @@ DSH 侧的对话历史也做了分段：宿主给追问的 user 消息加 `## �
 `## 追问 N` 标题，首问加 `## 提问`，这样在会话视图里一眼能分清哪次是首问、
 哪次是追问。
 
-### 工具条上的两个选择
+### 工具条上的三个选择
 
-划词后弹出的胶囊分两段，中间一条竖线隔开：
+划词后弹出的胶囊分三段，中间两条竖线隔开：
 
 | 按钮 | 行为 |
 |---|---|
 | 发给 Agent | **另起一个会话**：清空面板、把本次选区当一个新问题发出去 |
 | 追问 | **在当前会话上继续**：把本次划选的文字当作追问内容追加进去，面板保留之前的回合 |
+| 截图 | **不取文字，只截屏**：胶囊收起，屏幕压暗，左键框选一块区域，松手把图片发给 Agent |
 
 面板里还没有会话时（刚打开、还没问过），「追问」是灰的——没有可以接续的会话。
 「追问」的提示词与输入框提交的追问走同一条路径（`## 追问 N`），
 只是内容来自新的选区而不是你手打的字。
+
+### 截图是怎么做的
+
+点「截图」之后：
+
+1. **胶囊先收起**，屏幕静默 180ms——否则胶囊会被拍进画面里。
+2. **抓一整块虚拟屏幕**（多显示器也算进去），同时生成一份**压暗版**
+   （每个像素乘 0.42）。
+3. 弹出一个**盖住整块屏幕的遮罩窗**，把压暗版铺上去，顶部一条提示：
+   「左键拖拽选择截图区域 · Esc 或右键取消」。
+4. **按住左键拖动**：选区内恢复原来的亮度，四周留蓝色描边，右上角显示尺寸。
+   松手就按这个矩形裁剪；`Esc` 或**右键**取消。
+5. 裁剪结果编码成 **PNG**（自己写的编码器，`companion/png.mjs`：
+   逐行 `filter 0` + `zlib.deflateSync`），以 base64 通过 socket 发给宿主。
+6. 宿主把图片按 DSH 的用户消息格式（`content: [{type:'image', ...}]`）
+   塞进这一轮问题，模型能直接看图。
+
+遮罩窗是**普通窗口**（不是分层窗口）：它要盖满整块屏幕，
+用 `UpdateLayeredWindow` 反而麻烦。选区高亮直接画在压暗图上，
+不靠 alpha 挖洞——分层窗口只有一层 alpha，挖洞只会让背后的应用透上来。
+
+> **踩过的坑**：压暗版像素要整块搬进原生内存时用 `koffi.encode(ptr,'uint8_t',bytes,len)`，
+> 不要用 `MoveMemory`（koffi 的 `MoveMemory` 签名对不上 Uint8Array，
+> 而且 `RtlMoveMemory` 在 `ntdll.dll` 里，`koffi.load` 的路径写不对会直接抛）。
+>
+> **另一个坑**：cmd 的 `set X=1 && cmd` 会把 `&&` 前那个空格留在值里
+> （值变成 `"1 "`），所以判断环境变量要 `String(v ?? '').trim() === '1'`，
+> 不能用 `=== '1'`。
 
 ### 追问区怎么画的
 
@@ -173,6 +203,8 @@ companion/markdown.mjs   轻量 Markdown → 行 + 样式
 companion/gesture.mjs    划词手势识别
 companion/selection.mjs  UIA / 剪贴板取词
 companion/gdiplus.mjs    GDI+ 抗锯齿圆角
+companion/screenshot.mjs 屏幕抓取 + 框选遮罩窗
+companion/png.mjs       最小 PNG 编码器（zlib deflate）
 companion/devhost.mjs    独立测试台（假宿主）
 locale/             meta.title / meta.description
 docs/DESIGN.md      详细设计（关键决策与踩过的坑）
@@ -192,6 +224,9 @@ tools\run-dev.cmd
 tools\node.cmd tools\asar-list.mjs
 tools\node.cmd tools\asar-grep.mjs dsh-command-compact
 tools\node.cmd tools\asar-cat.mjs <path-in-asar>
+
+# 截图流水线自测（抓屏→框选→裁剪→PNG 编码，全自动）
+cmd /c "set ELECTRON_RUN_AS_NODE=1 && set DSH_QA_HOST_ENTRY=D:\DSH\resources\app.asar\dsh\index.js && set DSH_QA_ALLOW_BLACK=1 && ""D:\DSH\DeepSeek Harness.exe"" tools\shot-selftest.mjs"
 ```
 
 > 工具需要知道 DSH 装在哪。默认从 `DSH_NODE_EXECUTABLE` 的上级目录推断
@@ -227,6 +262,11 @@ tools\node.cmd tools\asar-cat.mjs <path-in-asar>
 - **管理员权限的应用读不到**：非提权进程对提权窗口没有 UIA 访问权。
 - **剪贴板兜底会短暂占用剪贴板**：只在 UIA 失败时触发。
 - **公式不排版**：只做行级 Markdown，`$...$` 会显示成源码。
+- **截图要模型支持看图**：宿主侧会检查当前模型的 `inputModalities`，
+  不支持就明确报错，不会把图片悄悄丢掉。
+- **屏幕息屏 / 桌面未合成时抓屏是全黑**：抓屏走 `BitBlt`，
+  息屏或远程会话没有合成器时拿不到真实像素（PowerShell 的 GDI+ 同款接口也一样黑）。
+- **截图不支持标注/马赛克**：只做矩形框选，没有画笔和撤销。
 - **原生 `/compact` 在某些 profile 被禁用**：billion-context 的 gate 会把
   `dsh-command-compact` / `dsh-compaction-basic` 置为 `disabled:true`，
   实际的上下文压缩由 billion-context 的 compress 工具完成。

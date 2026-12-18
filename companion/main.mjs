@@ -17,6 +17,7 @@ import { createApi, declareDpiAwareness, readWorkArea } from './win32.mjs'
 import { createWindowKit, runLoop } from './window.mjs'
 import { createGestureDetector } from './gesture.mjs'
 import { createSelectionReader, readClassName, readClipboardText } from './selection.mjs'
+import { createScreenshotKit } from './screenshot.mjs'
 import { createFontCache, drawPanel, drawToolbar, layoutPanel, layoutToolbar, panelHitTest, panelIsClickable, setGdiplus, toolbarHitTest } from './paint.mjs'
 
 import { createGdiplus } from './gdiplus.mjs'
@@ -41,6 +42,8 @@ try {
 const kit = createWindowKit(api)
 const fonts = createFontCache(api)
 const reader = createSelectionReader(api)
+/** 截图：抓屏 → 冻结 → 拖选区 → 裁成 PNG。 */
+const screenshot = createScreenshotKit(api, kit, { log, fonts })
 
 /** 当前划词状态。 */
 let selection = null
@@ -410,11 +413,13 @@ const toolbar = kit.create({
     log(`toolbar down at (${point.x},${point.y})`)
   },
   onClick(point) {
-    // 胶囊切成两半：左「发给 Agent」开新会话，右「追问」在原会话上继续。
+    // 胶囊切成三段：左「发给 Agent」开新会话，中「追问」在原会话上继续，
+    // 右「截图」抓一块屏幕区域交给 agent。
     const id = toolbarHitTest(toolbarScale(), toolbar.width, toolbar.height, point)
     log(`toolbar up at (${point.x},${point.y}) segment=${id}`)
     toolbarHover = null
     if (id === 'secondary') onFollowupFromToolbar()
+    else if (id === 'tertiary') onScreenshotFromToolbar()
     else onSendToAgent()
   },
 })
@@ -1242,6 +1247,18 @@ function onSendToAgent() {
   if (selection === null) return
   const text = selection.text
   hideToolbar()
+  beginNewQuery(text)
+  send({ type: 'ask', requestId: `${Date.now()}-${Math.random().toString(36).slice(2, 8)}`, text })
+}
+
+/**
+ * 开始一次**新的**查询：把上一条会话释放掉，再把面板清干净。
+ *
+ * 「发给 Agent」和「截图」两条路都要走这一步，所以单独拎出来。
+ * `header` 是面板顶上那一行显示的东西（划词时是选区文字，
+ * 截图时是「屏幕截图 800×600」这种描述）。
+ */
+function beginNewQuery(header) {
   // 上一次面板的会话如果还开着，先释放掉，避免划词会话越堆越多。
   if (panel.sessionId !== '') {
     send({ type: 'release', sessionId: panel.sessionId })
@@ -1251,7 +1268,7 @@ function onSendToAgent() {
   // 新的划词询问开始了：这时候才把之前那些「没保存、已关闭」的会话删掉。
   // （关闭面板时只是标记，不删——用户要求保留前一次对话直到新的划词。）
   flushPendingDelete()
-  panel.selection = text.length > 400 ? `${text.slice(0, 400)}…` : text
+  panel.selection = header.length > 400 ? `${header.slice(0, 400)}…` : header
   // 新的一次查询从「不保留」开始，状态也清空。
   panel.keep = false
   panel.status = ''
@@ -1269,7 +1286,43 @@ function onSendToAgent() {
   panel.visible = true
   panel.minimized = false
   showPanel()
-  send({ type: 'ask', requestId: `${Date.now()}-${Math.random().toString(36).slice(2, 8)}`, text })
+}
+
+/**
+ * 工具条上的「截图」：抓一块屏幕区域，连同选区文字一起交给 agent。
+ *
+ * 流程跟微信/QQ 的截图一样：
+ *  1. 先把胶囊藏掉 —— 不藏的话它会被截进画面里；
+ *  2. 铺一层压暗的冻结画面，用户左键拖出选区；
+ *  3. 松手后裁成 PNG 交给宿主，宿主再把它入到对话里。
+ */
+async function onScreenshotFromToolbar() {
+  if (selection === null) return
+  const contextText = selection.text
+  hideToolbar('screenshot')
+  // 胶囊刚藏掉的那一瞬间，合成器可能还留着它 —— 抓屏是从屏幕 DC 取的，
+  // 这一帧要是把它截进去，用户看到的就是「我截了个胶囊」。
+  await sleep(180)
+  const started = screenshot.start({
+    onDone(result) {
+      beginNewQuery(`屏幕截图 ${result.width}×${result.height}`)
+      send({
+        type: 'ask',
+        requestId: `${Date.now()}-${Math.random().toString(36).slice(2, 8)}`,
+        text: contextText,
+        image: {
+          mediaType: 'image/png',
+          data: result.png.toString('base64'),
+          width: result.width,
+          height: result.height,
+        },
+      })
+    },
+    onCancel() {
+      log('screenshot cancelled')
+    },
+  })
+  if (!started) log('screenshot could not start')
 }
 
 /**
@@ -1535,7 +1588,7 @@ let gestureActive = true
  */
 const ASK_TRIGGER = process.env.DSH_QA_TRIGGER ?? path.join(os.tmpdir(), 'dsh-quick-ask-ask.txt')
 /** 维护通道开关：只有显式设成 '1' 才接受 JSON 指令。 */
-const ADMIN_ENABLED = process.env.DSH_QA_ADMIN === '1'
+const ADMIN_ENABLED = String(process.env.DSH_QA_ADMIN ?? '').trim() === '1'
 let lastTriggerCheck = 0
 
 function checkAskTrigger() {
@@ -1571,6 +1624,13 @@ function checkAskTrigger() {
 
 await runLoop(kit, async () => {
   const now = Date.now()
+  // 截图遮罩盖住了整个屏幕：这时候手势检测必须让位，
+  // 否则用户拖选区会被当成「划词」，划完还会弹一个胶囊出来。
+  if (screenshot.active) {
+    screenshot.tick()
+    lastTick = now
+    return
+  }
   // 面板可见时暂停划词检测（避免在面板上拖拽/选字时误触发）。
   // 但**收进任务栏之后必须恢复**：minimizePanel() 不动 panel.visible，
   // 而 panel.minimized / answerWindow.isMinimized 这两本 JS 侧的账都不可靠

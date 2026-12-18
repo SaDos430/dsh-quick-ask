@@ -131,6 +131,12 @@ plugin_manager(action="set_plugin", target="include:dsh-quick-ask", enabled=true
 - 截图核对界面：`tools\screenshot.ps1 -X <x> -Y <y> -W <w> -H <h>`，
   输出到 `%TEMP%\qa-shot.png`。
 - 读 DSH 的 app.asar：`tools\node.cmd tools\asar-list.mjs` / `asar-grep.mjs` / `asar-cat.mjs`。
+- 截图流水线自测（抓屏→框选→裁剪→PNG 编码，全自动，不需要人参与）：
+  ```powershell
+  cmd /c "set ELECTRON_RUN_AS_NODE=1 && set DSH_QA_HOST_ENTRY=D:\DSH\resources\app.asar\dsh\index.js && set DSH_QA_ALLOW_BLACK=1 && ""D:\DSH\DeepSeek Harness.exe"" tools\shot-selftest.mjs"
+  ```
+  `DSH_QA_HOST_ENTRY` 必须给（不然 koffi 找不到宿主入口）。抓屏在息屏/无合成器的
+  机器上是全黑，这时要 `DSH_QA_ALLOW_BLACK=1` 才放行（值同样要 trim）。
 
 ## 改文件时的坑
 
@@ -156,6 +162,12 @@ plugin_manager(action="set_plugin", target="include:dsh-quick-ask", enabled=true
 - **输入框是多行的，位置要从 `state.inputLayout` 反查。** `wrapInputText()` 每帧
   把 `{lines, lineHeight, textTop, textLeft, maxWidth, visibleLines, scroll}` 写回
   `state.inputLayout`；鼠标点击换算成字符下标要用它，别自己再量一遍。
+- **cmd 的 `set X=1 && cmd` 会把 `&&` 前那个空格留在值里**（实测值是 `"1 "`）。
+  所以判断环境变量一律写成 `String(process.env.X ?? '').trim() === '1'`，
+  不能用 `=== '1'`。
+- **原生内存整块搬运用 `koffi.encode(ptr, 'uint8_t', bytes, len)`**，
+  它收 `Uint8Array`（`companion/layered.mjs` 就是这么写的）。
+  不要用 `RtlMoveMemory` / `koffi.load('ntdll.dll')`——路径不可靠。
 - `.ps1` 文件纯 ASCII（见硬约束 3）。
 
 ## 当前分支
@@ -171,8 +183,8 @@ plugin_manager(action="set_plugin", target="include:dsh-quick-ask", enabled=true
   `ctx.get('compaction')` 与 `agent.ctx.get('compaction')` 都是 `undefined`。
 - **维护通道是开发钩子，不是正式功能**：伴生进程读 `%TEMP%\dsh-quick-ask-ask.txt`
   的 JSON 指令。任何本机进程都能写这个文件，所以它**必须**有 env 开关
-  （`process.env.DSH_QA_ADMIN === '1'`），并且路径要用 `os.tmpdir()` 而不是字面量
-  `%TEMP%`。
+  （`String(process.env.DSH_QA_ADMIN ?? '').trim() === '1'`），并且路径要用
+  `os.tmpdir()` 而不是字面量 `%TEMP%`。
 
 ## 详细文档
 

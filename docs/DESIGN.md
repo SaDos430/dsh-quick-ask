@@ -138,6 +138,30 @@ UIA 的选区矩形在部分应用里缺失（记事本就只给 `text` + `pid`�
 `source.rpcId` 必须给：官方 session 装配用它做去重，缺了会话在 DSH 对话视图里会报
 "received more than one start Match"。
 
+### 7. 截图：整屏抓取 + 遮罩窗框选
+
+参考微信 / QQ 的截图：点一下按钮，整块屏幕变暗，拖一个框出来。
+
+| 步骤 | 实现 | 为什么这么选 |
+|---|---|---|
+| 收起胶囊 | `hideToolbar()` 后 `sleep(180)` | 胶囊是置顶窗口，不收掉就会被拍进画面 |
+| 抓屏 | `BitBlt` 从 `GetDC(NULL)` 拿整块**虚拟屏幕**（`SM_XVIRTUALSCREEN` 等） | 多显示器拼成一张，左侧显示器在负坐标上 |
+| 压暗 | 每个像素乘 0.42，另存一份 | 不用分层窗口的 alpha：遮罩窗是**普通窗口**，alpha 只会让背后的应用透上来 |
+| 遮罩 | 一个盖满虚拟屏幕的 `WS_POPUP` 顶层窗，`WM_EX_NOACTIVATE` | 不能抢焦点，否则用户原来的窗口就失焦了 |
+| 框选 | `WM_LBUTTONDOWN` 开始拖，`WM_MOUSEMOVE` 更新矩形，`WM_LBUTTONUP` 结束 | 选区内把**原亮度**画回去 + 蓝色描边 + 尺寸标签 |
+| 取消 | `Esc`（轮询 `GetAsyncKeyState`）或**右键** | 遮罩窗不激活，收不到键盘消息，只能轮询 |
+| 裁剪 | 从抓到的原始像素里按矩形取，重新编码 PNG | 编码器自己写（`companion/png.mjs`）：`filter 0` + `zlib.deflateSync` + CRC32 |
+| 入模 | 宿主侧塞进 user message 的 `content: [{type:'image', ...}]` | 和官方 `dsh-llm` 的 `createUserMessage` 一个形状 |
+
+几个坑：
+
+- **压暗像素的搬运**用 `koffi.encode(ptr,'uint8_t',bytes,len)`（收 `Uint8Array`），
+  不要用 `RtlMoveMemory`（`ntdll.dll` 路径在 koffi 里不可靠）。
+- **别在遮罩窗上挖 alpha 洞**：分层窗口只有一层 alpha，挖洞透出来的是背后的应用，
+  不是遮罩层自己的底色。
+- **抓屏可能全黑**：息屏、远程会话没有合成器时 `BitBlt` 拿不到真实像素。
+  这是环境问题不是代码问题（同一台机器上曾抓到真实颜色）。
+
 ## 已知限制
 
 - **目标应用必须是前台窗口**：UIA 读的是 focused element，后台窗口里的选区读不到。
@@ -159,5 +183,8 @@ UIA 的选区矩形在部分应用里缺失（记事本就只给 `text` + `pid`�
 | `companion/markdown.mjs` | 轻量 Markdown → 行 + 样式 |
 | `companion/gesture.mjs` | 划词手势识别 |
 | `companion/selection.mjs` | UIA / 剪贴板取词 |
+| `companion/screenshot.mjs` | 屏幕抓取 + 框选遮罩窗 |
+| `companion/png.mjs` | 最小 PNG 编码器（zlib deflate） |
 | `companion/devhost.mjs` | 独立测试台（假宿主） |
 | `tools/screenshot.ps1` | 截屏工具（人工核对界面） |
+| `tools/shot-selftest.mjs` | 截图流水线自测（抓屏→框选→裁剪→PNG，全自动） |

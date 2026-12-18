@@ -40,7 +40,7 @@ const LATEX_ENVIRONMENTS = {
   vmatrix: ['|', '|'],
   Vmatrix: ['‖', '‖'],
   matrix: ['', ''],
-  cases: ['{', ''],
+  cases: ['{', '}'],
   aligned: ['', ''],
   align: ['', ''],
   alignat: ['', ''],
@@ -381,12 +381,92 @@ function convertLatex(source) {
   return out
 }
 
-/** 处理 `$...$` / `$$...$$`：去掉定界符并把命令换成 Unicode。 */
+/** 处理 `$...$` / `$$...$$` / `\(...\)` / `\[...\]`：去掉定界符并把命令换成 Unicode。 */
 function stripMath(text) {
-  if (typeof text !== 'string' || text.indexOf('$') < 0) return text
+  if (typeof text !== 'string' || !/\$|\\\(|\\\[/.test(text)) return text
   return text
     .replace(/\$\$([\s\S]*?)\$\$/g, (_all, body) => latexToText(body).trim())
+    .replace(/\\\[([\s\S]*?)\\\]/g, (_all, body) => latexToText(body).trim())
+    .replace(/\\\(([\s\S]*?)\\\)/g, (_all, body) => latexToText(body).trim())
     .replace(/\$([^$\n]+)\$/g, (_all, body) => latexToText(body).trim())
+}
+
+/**
+ * 还原 Markdown 反斜杠转义（`\(`、`\_`、`\|` 等）。
+ * 在数学定界符和行内代码之外使用。
+ */
+function unescapeMarkdown(text) {
+  return text.replace(/\\([\\`*_{}\[\]()#+\-.!|])/g, '$1')
+}
+
+/**
+ * 按「不在数学定界符内、且未转义」的 `|` 拆表格单元。
+ * `\(...\)`、`\[...\]`、`$...$`、`$$...$$` 里的竖线属于公式，不能当列分隔符。
+ */
+function splitTableCells(trimmed) {
+  let line = trimmed.trim()
+  if (line.startsWith('|')) line = line.slice(1)
+  if (line.endsWith('|')) line = line.slice(0, -1)
+  const cells = []
+  let current = ''
+  let parenMath = false
+  let bracketMath = false
+  let dollarMath = false
+  let dollarDouble = false
+  for (let i = 0; i < line.length; i += 1) {
+    const ch = line[i]
+    const next = line[i + 1]
+    if (ch === '\\' && next !== undefined) {
+      if (next === '\\') {
+        current += '\\\\'
+        i += 1
+        continue
+      }
+      if (next === '(' || next === ')' || next === '[' || next === ']') {
+        if (next === '(') parenMath = true
+        else if (next === ')') parenMath = false
+        else if (next === '[') bracketMath = true
+        else bracketMath = false
+        current += `\\${next}`
+        i += 1
+        continue
+      }
+      if (next === '|') {
+        current += parenMath || bracketMath || dollarMath ? '\\|' : '|'
+        i += 1
+        continue
+      }
+      current += ch
+      continue
+    }
+    if (ch === '$' && !parenMath && !bracketMath) {
+      if (next === '$' && !dollarMath) {
+        dollarMath = true
+        dollarDouble = true
+        current += '$$'
+        i += 1
+        continue
+      }
+      if (next === '$' && dollarMath && dollarDouble) {
+        dollarMath = false
+        dollarDouble = false
+        current += '$$'
+        i += 1
+        continue
+      }
+      if (!dollarDouble) dollarMath = !dollarMath
+      current += ch
+      continue
+    }
+    if (ch === '|' && !parenMath && !bracketMath && !dollarMath) {
+      cells.push(current.trim())
+      current = ''
+      continue
+    }
+    current += ch
+  }
+  cells.push(current.trim())
+  return cells
 }
 
 /* ------------------------------------------------------------------ */
@@ -418,16 +498,17 @@ export function parseInline(input) {
       if (piece === '') continue
       const link = /^(!?)\[([^\]]*)\]\(([^)]*)\)$/.exec(piece)
       if (link !== null) {
-        const label = link[2]
+        const label = unescapeMarkdown(link[2])
         runs.push(run(link[1] === '!' ? (label === '' ? '图片' : label) : label, { link: true }))
         continue
       }
+      const plain = unescapeMarkdown(piece)
       // 粗体 / 斜体 / 删除线
       const pattern = /(\*\*[^*]+\*\*|__[^_]+__|\*[^*\n]+\*|_[^_\n]+_|~~[^~]+~~)/g
       let last = 0
       let match
-      while ((match = pattern.exec(piece)) !== null) {
-        if (match.index > last) runs.push(run(piece.slice(last, match.index)))
+      while ((match = pattern.exec(plain)) !== null) {
+        if (match.index > last) runs.push(run(plain.slice(last, match.index)))
         const token = match[0]
         if (token.startsWith('**') || token.startsWith('__')) {
           runs.push(run(token.slice(2, -2), { bold: true }))
@@ -438,7 +519,7 @@ export function parseInline(input) {
         }
         last = match.index + token.length
       }
-      if (last < piece.length) runs.push(run(piece.slice(last)))
+      if (last < plain.length) runs.push(run(plain.slice(last)))
     }
   }
   return runs.filter((item) => item.text !== '')
@@ -477,11 +558,13 @@ export function renderMarkdown(text) {
   let tableHasSeparator = false
 
   /**
-   * 正在收集的 `$$ ... $$` 块级公式（各行原文）。
+   * 正在收集的块级公式（`$$ ... $$` 或 `\[ ... \]`，各行原文）。
    * 行内 `stripMath` 只看单行，跨行的公式块会原样漏成源码，所以单独收。
    * @type {string[] | null}
    */
   let mathBlock = null
+  /** 当前块级公式的结束行（`$$` 或 `\]`）。 */
+  let mathClose = '$$'
 
   /** 收尾一个 `$$ ... $$` 块：转成可读文本，每行一个普通文本块。 */
   const flushMath = () => {
@@ -530,7 +613,7 @@ export function renderMarkdown(text) {
     // 中间的内容（可能是多行，比如矩阵）整体交给 latexToText。
     // 注意：公式块内的内容原样收集，不再当围栏代码/表格解析。
     if (mathBlock !== null) {
-      if (trimmedText === '$$') flushMath()
+      if (trimmedText === mathClose) flushMath()
       else mathBlock.push(line)
       continue
     }
@@ -560,22 +643,23 @@ export function renderMarkdown(text) {
       continue
     }
 
-    if (trimmedText === '$$') {
+    if (trimmedText === '$$' || trimmedText === '\\[') {
       flushTable()
       mathBlock = []
+      mathClose = trimmedText === '$$' ? '$$' : '\\]'
       continue
     }
 
     // 表格：连续的 | ... | 行
     if (/^\s*\|.*\|\s*$/.test(trimmed)) {
-      const cells = trimmed.trim().replace(/^\||\|$/g, '').split('|').map((cell) => cell.trim())
+      const cells = splitTableCells(trimmed)
       // 分隔行 |---|---|：它证明这张表的第一行是表头。
       if (cells.every((cell) => /^:?-{2,}:?$/.test(cell) || cell === '')) {
         tableHasSeparator = true
         continue
       }
       const cleaned = cells.map((cell) =>
-        stripMath(cell).replace(/\*\*([^*]+)\*\*/g, '$1').replace(/`([^`]+)`/g, '$1'),
+        unescapeMarkdown(stripMath(cell)).replace(/\*\*([^*]+)\*\*/g, '$1').replace(/`([^`]+)`/g, '$1'),
       )
       if (pendingFirst === null && pendingTable.length === 0) {
         pendingFirst = cleaned

@@ -11,14 +11,37 @@
  */
 
 import net from 'node:net'
+import os from 'node:os'
+import fs from 'node:fs'
 import { spawn } from 'node:child_process'
 import { randomBytes } from 'node:crypto'
 import { fileURLToPath } from 'node:url'
 import path from 'node:path'
+import { encodePng } from './png.mjs'
 
 const here = path.dirname(fileURLToPath(import.meta.url))
 const companionEntry = path.join(here, 'main.mjs')
 const fake = process.argv.includes('--fake')
+
+/** 测试台自带的示例图片（写到临时目录，回答里用 Markdown 图片引用它）。 */
+const testImagePath = path.join(os.tmpdir(), 'dsh-qa-test-image.png')
+try {
+  const width = 180
+  const height = 90
+  const rgb = Buffer.alloc(width * height * 3)
+  for (let y = 0; y < height; y++) {
+    for (let x = 0; x < width; x++) {
+      const offset = (y * width + x) * 3
+      const checker = ((x >> 4) + (y >> 4)) % 2 === 0
+      rgb[offset] = checker ? 0x4f : 0x10
+      rgb[offset + 1] = checker ? 0x9c : 0x14
+      rgb[offset + 2] = checker ? 0xff : 0x1c
+    }
+  }
+  fs.writeFileSync(testImagePath, encodePng(width, height, rgb))
+} catch {
+  /* 写不了也不影响其它测试 */
+}
 
 const token = randomBytes(32).toString('hex')
 const server = net.createServer((socket) => {
@@ -94,6 +117,8 @@ async function reply(socket, message) {
   const question = typeof message.question === 'string' ? message.question.trim() : ''
   const answer = [
     question === '' ? '## 这是测试回答\n' : `## 这是测试回答（针对追问：${question}）\n`,
+    '\n',
+    `![示例图片](${testImagePath})\n`,
     '\n',
     '**角动量守恒**是指一个封闭系统总角动量保持不变。\n',
     '\n',

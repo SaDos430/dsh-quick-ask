@@ -17,6 +17,9 @@ import { createApi, declareDpiAwareness, readWorkArea } from './win32.mjs'
 import { createWindowKit, runLoop } from './window.mjs'
 import { createGestureDetector } from './gesture.mjs'
 import { createSelectionReader, readClassName, readClipboardText } from './selection.mjs'
+import { createScreenshotKit } from './screenshot.mjs'
+import { createImageStore, loadImageBytes } from './image.mjs'
+import { collectMathItems, renderMathBatch } from './mathtex.mjs'
 import { createFontCache, drawPanel, drawToolbar, layoutPanel, layoutToolbar, panelHitTest, panelIsClickable, setGdiplus, toolbarHitTest } from './paint.mjs'
 
 import { createGdiplus } from './gdiplus.mjs'
@@ -40,7 +43,11 @@ try {
 
 const kit = createWindowKit(api)
 const fonts = createFontCache(api)
+/** 图片仓库：截图预览 + 回答里的 Markdown 图片。 */
+const images = createImageStore(api)
 const reader = createSelectionReader(api)
+/** 截图：抓屏 → 冻结 → 拖选区 → 裁成 PNG。 */
+const screenshot = createScreenshotKit(api, kit, { log, fonts })
 
 /** 当前划词状态。 */
 let selection = null
@@ -201,6 +208,14 @@ const panel = {
    * 要能看到上一次的提问和回答。
    */
   minimized: false,
+  /**
+   * 等待宿主的 answer-start 时先记下的提问回合。
+   *
+   * 新会话的 answer-start 会把 turns 整个清空（同一会话追问才追加），
+   * 截图提问就是在 answer-start 之前先塞了「我的截图」回合，
+   * 不记在这里就会被清掉。answer-start 时补回 turns。
+   */
+  pendingTurn: undefined,
 }
 
 /**
@@ -226,6 +241,80 @@ function answerPlainText() {
     .filter((turn) => turn.kind === 'answer')
     .map((turn) => turn.text)
     .join('\n\n')
+}
+
+/**
+ * 回答文本里的 Markdown 图片（`![alt](src)`）地址。
+ * 每个地址只请求一次，成功解码后重绘面板。
+ */
+const requestedImages = new Set()
+
+/** 扫描一个回合里的 Markdown 图片并异步加载。 */
+function requestTurnImages(turn) {
+  if (turn === undefined || turn === null || typeof turn.text !== 'string') return
+  const pattern = /!\[[^\]]*\]\(([^)\n]+?)\)/g
+  let match
+  while ((match = pattern.exec(turn.text)) !== null) {
+    const src = match[1].replace(/\s+["'][^"']*["']\s*$/, '').trim()
+    if (src === '' || requestedImages.has(src) || images.has(src)) continue
+    requestedImages.add(src)
+    void loadMarkdownImage(src)
+  }
+}
+
+async function loadMarkdownImage(src) {
+  try {
+    const bytes = await loadImageBytes(src)
+    images.set(src, bytes)
+    log(`image loaded ${src.slice(0, 80)}`)
+    answerWindow?.repaint()
+  } catch (error) {
+    log(`image load failed (${src.slice(0, 80)}): ${error instanceof Error ? error.message : String(error)}`)
+  }
+}
+
+/** 已请求过渲染的公式键；同一个公式不重复启动 Edge。 */
+const requestedMath = new Set()
+
+/**
+ * 扫描回答里的公式并用 KaTeX 渲染成透明 PNG。
+ * 渲染在后台进行，完成后塞进图片仓库并重绘；渲染失败则布局层自动回退成
+ * latexToText 的 Unicode 近似，不会让回答消失。
+ */
+function requestTurnMath(turn) {
+  if (turn === undefined || turn === null || typeof turn.text !== 'string') return
+  const items = collectMathItems(turn.text)
+  const missing = []
+  for (const item of items) {
+    if (images.has(item.key) || requestedMath.has(item.key)) continue
+    requestedMath.add(item.key)
+    missing.push(item)
+  }
+  if (missing.length === 0) return
+  void (async () => {
+    let rendered = []
+    try {
+      rendered = await renderMathBatch(missing)
+    } catch (error) {
+      log(`math render failed: ${error instanceof Error ? error.message : String(error)}`)
+    }
+    let loaded = 0
+    for (const part of rendered) {
+      try {
+        images.set(part.key, part.png)
+        loaded += 1
+      } catch (error) {
+        log(`math decode failed ${part.key}: ${error instanceof Error ? error.message : String(error)}`)
+      }
+    }
+    for (const item of missing) {
+      if (!images.has(item.key)) requestedMath.delete(item.key)
+    }
+    if (loaded > 0) {
+      log(`math rendered ${loaded}/${missing.length}`)
+      answerWindow?.repaint()
+    }
+  })()
 }
 
 
@@ -343,6 +432,12 @@ function dispatchHostMessage(message) {
       panel.visible = true
       // 面板可能正收在任务栏里：答案进来了要把它叫回来。
       panel.minimized = false
+      // 新会话会清空 turns：把 answer-start 之前先塞进去的提问回合
+      // （截图提问）补回来。
+      if (panel.pendingTurn !== undefined) {
+        panel.turns.push(panel.pendingTurn)
+        panel.pendingTurn = undefined
+      }
       // 开一个新的「回答」回合，正文往它里面流。
       panel.turns.push({ kind: 'answer', text: '' })
       showPanel()
@@ -350,16 +445,22 @@ function dispatchHostMessage(message) {
     }
     case 'delta': {
       const turn = currentAnswerTurn()
-      if (turn !== undefined) turn.text += message.text ?? ''
+      if (turn !== undefined) {
+        turn.text += message.text ?? ''
+        requestTurnImages(turn)
+      }
       panel.status = '正在思考…'
       answerWindow?.repaint()
       break
     }
 
-    case 'done':
+    case 'done': {
       panel.status = ''
+      const turn = currentAnswerTurn()
+      if (turn !== undefined) requestTurnMath(turn)
       answerWindow?.repaint()
       break
+    }
     case 'error':
       panel.error = true
       panel.status = message.message ?? '出错了'
@@ -410,11 +511,13 @@ const toolbar = kit.create({
     log(`toolbar down at (${point.x},${point.y})`)
   },
   onClick(point) {
-    // 胶囊切成两半：左「发给 Agent」开新会话，右「追问」在原会话上继续。
+    // 胶囊切成三段：左「发给 Agent」开新会话，中「追问」在原会话上继续，
+    // 右「截图」抓一块屏幕区域交给 agent。
     const id = toolbarHitTest(toolbarScale(), toolbar.width, toolbar.height, point)
     log(`toolbar up at (${point.x},${point.y}) segment=${id}`)
     toolbarHover = null
     if (id === 'secondary') onFollowupFromToolbar()
+    else if (id === 'tertiary') onScreenshotFromToolbar()
     else onSendToAgent()
   },
 })
@@ -579,7 +682,7 @@ const answerWindow = kit.create({
     log('panel restored from taskbar')
   },
   onPaint({ hdc, width, height }) {
-    drawPanel(api, hdc, { width, height, scale: panelScale(), fonts, state: panel })
+    drawPanel(api, hdc, { width, height, scale: panelScale(), fonts, state: panel, images })
   },
   onHitTest(point) {
     // 只在头部返回 HTCAPTION 交给系统拖动；边缘缩放由我们在客户区自己处理
@@ -1242,6 +1345,18 @@ function onSendToAgent() {
   if (selection === null) return
   const text = selection.text
   hideToolbar()
+  beginNewQuery(text)
+  send({ type: 'ask', requestId: `${Date.now()}-${Math.random().toString(36).slice(2, 8)}`, text })
+}
+
+/**
+ * 开始一次**新的**查询：把上一条会话释放掉，再把面板清干净。
+ *
+ * 「发给 Agent」和「截图」两条路都要走这一步，所以单独拎出来。
+ * `header` 是面板顶上那一行显示的东西（划词时是选区文字，
+ * 截图时是「屏幕截图 800×600」这种描述）。
+ */
+function beginNewQuery(header) {
   // 上一次面板的会话如果还开着，先释放掉，避免划词会话越堆越多。
   if (panel.sessionId !== '') {
     send({ type: 'release', sessionId: panel.sessionId })
@@ -1251,7 +1366,7 @@ function onSendToAgent() {
   // 新的划词询问开始了：这时候才把之前那些「没保存、已关闭」的会话删掉。
   // （关闭面板时只是标记，不删——用户要求保留前一次对话直到新的划词。）
   flushPendingDelete()
-  panel.selection = text.length > 400 ? `${text.slice(0, 400)}…` : text
+  panel.selection = header.length > 400 ? `${header.slice(0, 400)}…` : header
   // 新的一次查询从「不保留」开始，状态也清空。
   panel.keep = false
   panel.status = ''
@@ -1263,13 +1378,65 @@ function onSendToAgent() {
   panel.inputLayout = null
   panel.inputFocused = false
   panel.turns = []
+  panel.pendingTurn = undefined
   panel.status = '正在思考…'
   panel.error = false
   panel.scroll = 0
   panel.visible = true
   panel.minimized = false
   showPanel()
-  send({ type: 'ask', requestId: `${Date.now()}-${Math.random().toString(36).slice(2, 8)}`, text })
+}
+
+/**
+ * 工具条上的「截图」：抓一块屏幕区域，连同选区文字一起交给 agent。
+ *
+ * 流程跟微信/QQ 的截图一样：
+ *  1. 先把胶囊藏掉 —— 不藏的话它会被截进画面里；
+ *  2. 铺一层压暗的冻结画面，用户左键拖出选区；
+ *  3. 松手后裁成 PNG 交给宿主，宿主再把它入到对话里。
+ */
+async function onScreenshotFromToolbar() {
+  if (selection === null) return
+  const contextText = selection.text
+  hideToolbar('screenshot')
+  // 胶囊刚藏掉的那一瞬间，合成器可能还留着它 —— 抓屏是从屏幕 DC 取的，
+  // 这一帧要是把它截进去，用户看到的就是「我截了个胶囊」。
+  await sleep(180)
+  const started = screenshot.start({
+    onDone(result) {
+      beginNewQuery(`屏幕截图 ${result.width}×${result.height}`)
+      // 把这张截图解码进内存，在「我的截图」回合里直接显示。
+      const shotKey = `shot:${Date.now()}-${Math.random().toString(36).slice(2, 8)}`
+      try {
+        images.set(shotKey, result.png)
+      } catch (error) {
+        log(`screenshot preview decode failed: ${error instanceof Error ? error.message : String(error)}`)
+      }
+      const turn = {
+        kind: 'question',
+        label: '我的截图',
+        text: contextText,
+        images: [{ key: shotKey, alt: '屏幕截图' }],
+      }
+      panel.turns.push(turn)
+      panel.pendingTurn = turn
+      send({
+        type: 'ask',
+        requestId: `${Date.now()}-${Math.random().toString(36).slice(2, 8)}`,
+        text: contextText,
+        image: {
+          mediaType: 'image/png',
+          data: result.png.toString('base64'),
+          width: result.width,
+          height: result.height,
+        },
+      })
+    },
+    onCancel() {
+      log('screenshot cancelled')
+    },
+  })
+  if (!started) log('screenshot could not start')
 }
 
 /**
@@ -1291,7 +1458,9 @@ function onFollowupFromToolbar() {
   }
   panel.selection = text.length > 400 ? `${text.slice(0, 400)}…` : text
   // 和输入框追问一样，先把「我问了什么」摆进对话里，别等回答回来才显示。
-  panel.turns.push({ kind: 'question', text })
+  const turn = { kind: 'question', text }
+  panel.turns.push(turn)
+  requestTurnImages(turn)
   panel.status = '正在思考…'
   panel.error = false
   panel.scroll = 0
@@ -1335,7 +1504,9 @@ function submitFollowup() {
   panel.inputLayout = null
   // 立刻把这条追问记进对话里：不等回答回来，面板上就该能看到「我问了什么」。
   // 后面宿主回的 answer-start 会再追加一个回答回合。
-  panel.turns.push({ kind: 'question', text: question })
+  const turn = { kind: 'question', text: question }
+  panel.turns.push(turn)
+  requestTurnImages(turn)
   panel.status = '正在思考…'
   send({
     type: 'ask',
@@ -1535,7 +1706,7 @@ let gestureActive = true
  */
 const ASK_TRIGGER = process.env.DSH_QA_TRIGGER ?? path.join(os.tmpdir(), 'dsh-quick-ask-ask.txt')
 /** 维护通道开关：只有显式设成 '1' 才接受 JSON 指令。 */
-const ADMIN_ENABLED = process.env.DSH_QA_ADMIN === '1'
+const ADMIN_ENABLED = String(process.env.DSH_QA_ADMIN ?? '').trim() === '1'
 let lastTriggerCheck = 0
 
 function checkAskTrigger() {
@@ -1571,6 +1742,13 @@ function checkAskTrigger() {
 
 await runLoop(kit, async () => {
   const now = Date.now()
+  // 截图遮罩盖住了整个屏幕：这时候手势检测必须让位，
+  // 否则用户拖选区会被当成「划词」，划完还会弹一个胶囊出来。
+  if (screenshot.active) {
+    screenshot.tick()
+    lastTick = now
+    return
+  }
   // 面板可见时暂停划词检测（避免在面板上拖拽/选字时误触发）。
   // 但**收进任务栏之后必须恢复**：minimizePanel() 不动 panel.visible，
   // 而 panel.minimized / answerWindow.isMinimized 这两本 JS 侧的账都不可靠

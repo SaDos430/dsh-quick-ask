@@ -6,7 +6,8 @@
  */
 
 import { wideString } from './win32.mjs'
-import { renderMarkdown } from './markdown.mjs'
+import { latexToText, renderMarkdown } from './markdown.mjs'
+import { MATH_DPR, MATH_FONT_SIZE, mathImageKey } from './mathtex.mjs'
 
 /**
  * 配色：纯黑底、白字、浅灰边框（用户指定）。
@@ -69,6 +70,11 @@ export const THEME = {
 /** RGB 三元组 → Win32 COLORREF（0x00BBGGRR）。 */
 export function rgb(r, g, b) {
   return ((b & 0xff) << 16) | ((g & 0xff) << 8) | (r & 0xff)
+}
+
+/** Win32 COLORREF → {r, g, b}（图片圆角混色用）。 */
+function colorParts(colorref) {
+  return { r: colorref & 0xff, g: (colorref >> 8) & 0xff, b: (colorref >> 16) & 0xff }
 }
 
 const FONT_UI = 'Microsoft YaHei UI'
@@ -244,7 +250,7 @@ function measureHeight(api, hdc, font, text, width, format) {
 
 /** 工具条本身就是那颗「纯黑胶囊」：窗口大小 = 胶囊大小。 */
 export const TOOLBAR_HEIGHT = 36
-export const TOOLBAR_WIDTH = 196
+export const TOOLBAR_WIDTH = 236
 
 export function layoutToolbar(scale) {
   const height = Math.round(TOOLBAR_HEIGHT * scale)
@@ -260,36 +266,50 @@ export function layoutToolbar(scale) {
 }
 
 /**
- * 工具条内部的两段几何。
+ * 工具条内部的三段几何。
  *
- *   [ 发给 Agent | 追问 ]
+ *   [ 发给 Agent | 追问 | 截图 ]
  *
- * `divider.x` 是中间那条竖线的位置；左边一段是主操作，右边一段是追问。
+ * `dividers[i].x` 是那条竖线的位置；左边一段是主操作，右边是追问，最右是截图。
+ * 文字框会在分隔线两侧各留 2px，避免字贴着线。
  */
 export function toolbarGeometry(scale, width, height) {
   const layout = layoutToolbar(scale)
-  // 分隔线放在 62% 处：「发给 Agent」比「追问」长得多。
-  const dividerX = Math.round(width * 0.62)
   const half = Math.max(1, Math.round(layout.dividerWidth / 2))
   const gap = Math.round(height * 0.26)
+  const usable = width - layout.pad * 2
+  // 主操作占一半，剩下的均分给「追问」和「截图」。
+  const primaryWidth = Math.round(usable * 0.5)
+  const rest = usable - primaryWidth
+  const secondaryWidth = Math.round(rest / 2)
+  const tertiaryWidth = rest - secondaryWidth
+  const divider1X = layout.pad + primaryWidth
+  const divider2X = divider1X + secondaryWidth
+  const inset = half * 2
   return {
-    primary: { left: layout.pad, top: 0, right: dividerX - half * 2, bottom: height },
-    divider: { x: dividerX, top: gap, bottom: height - gap },
-    secondary: { left: dividerX + half * 2, top: 0, right: width - layout.pad, bottom: height },
+    primary: { left: layout.pad, top: 0, right: divider1X - inset, bottom: height },
+    divider1: { x: divider1X, top: gap, bottom: height - gap },
+    secondary: { left: divider1X + inset, top: 0, right: divider2X - inset, bottom: height },
+    divider2: { x: divider2X, top: gap, bottom: height - gap },
+    tertiary: { left: divider2X + inset, top: 0, right: width - layout.pad, bottom: height },
   }
 }
 
-/** 工具条命中：返回 'primary'（发给 Agent）或 'secondary'（追问）。 */
+/**
+ * 工具条命中：返回 'primary'（发给 Agent）、'secondary'（追问）或 'tertiary'（截图）。
+ */
 export function toolbarHitTest(scale, width, height, point) {
   const geometry = toolbarGeometry(scale, width, height)
-  return point.x < geometry.divider.x ? 'primary' : 'secondary'
+  if (point.x < geometry.divider1.x) return 'primary'
+  if (point.x < geometry.divider2.x) return 'secondary'
+  return 'tertiary'
 }
 
 export function drawToolbar(api, hdc, { width, height, scale, fonts, hover, followupEnabled = true }) {
   const layout = layoutToolbar(scale)
   const geometry = toolbarGeometry(scale, width, height)
   const inset = Math.max(1, Math.round(scale))
-  const active = hover === 'primary' || hover === 'secondary'
+  const active = hover === 'primary' || hover === 'secondary' || hover === 'tertiary'
   // 先用边框色铺满整窗：窗口的 alpha 遮罩会把四角圆掉，露出来的这一圈就是描边。
   fill(
     api,
@@ -308,7 +328,8 @@ export function drawToolbar(api, hdc, { width, height, scale, fonts, hover, foll
   // 悬停的那一段盖一个内缩的圆角块：胶囊太小，只有这一块能明确回答
   // 「我点的是左半边还是右半边」。
   if (active) {
-    const segment = hover === 'primary' ? geometry.primary : geometry.secondary
+    const segment =
+      hover === 'primary' ? geometry.primary : hover === 'secondary' ? geometry.secondary : geometry.tertiary
     const blockInset = Math.round(4 * scale)
     fillRound(
       api,
@@ -323,11 +344,13 @@ export function drawToolbar(api, hdc, { width, height, scale, fonts, hover, foll
       THEME.bgHover,
     )
   }
-  // 中间那条分隔竖线。
+  // 两条分隔竖线。
   const pen = api.CreatePen(0 /* PS_SOLID */, layout.dividerWidth, THEME.borderDim)
   const oldPen = api.SelectObject(hdc, pen)
-  api.MoveToEx(hdc, geometry.divider.x, geometry.divider.top, null)
-  api.LineTo(hdc, geometry.divider.x, geometry.divider.bottom)
+  for (const divider of [geometry.divider1, geometry.divider2]) {
+    api.MoveToEx(hdc, divider.x, divider.top, null)
+    api.LineTo(hdc, divider.x, divider.bottom)
+  }
   api.SelectObject(hdc, oldPen)
   api.DeleteObject(pen)
 
@@ -349,6 +372,15 @@ export function drawToolbar(api, hdc, { width, height, scale, fonts, hover, foll
     geometry.secondary,
     // 没有活着的会话时「追问」点不动，用灰字说清楚，别让人以为点了没反应。
     followupEnabled ? THEME.text : THEME.muted,
+    api.DT_CENTER | api.DT_VCENTER | api.DT_SINGLELINE | api.DT_NOPREFIX,
+  )
+  drawText(
+    api,
+    hdc,
+    font,
+    '截图',
+    geometry.tertiary,
+    THEME.text,
     api.DT_CENTER | api.DT_VCENTER | api.DT_SINGLELINE | api.DT_NOPREFIX,
   )
 }
@@ -633,6 +665,75 @@ export function lineIndexOfCaret(lines, caret) {
 }
 
 /**
+ * 排一张图片：按原图比例折进正文宽度；太高再压高度。
+ * 图片还没加载（或解码失败）时给一个占位块，等加载完重排即可。
+ *
+ * @param {{api:any, hdc:any, fonts:any, images?:any}} ctx
+ * @param {number} scale
+ * @param {number} maxWidth
+ * @param {string} key 图片键
+ * @param {string} alt
+ */
+function layoutImage(ctx, scale, maxWidth, key, alt) {
+  const store = ctx.images ?? null
+  const natural = store === null ? undefined : store.size(key)
+  const maxHeight = Math.round(360 * scale)
+  const available = Math.max(1, Math.round(maxWidth))
+  if (natural === undefined) {
+    return {
+      kind: 'image',
+      height: Math.round(56 * scale),
+      indent: 0,
+      imageKey: key,
+      imageAlt: alt,
+      imageWidth: Math.min(available, Math.round(280 * scale)),
+      placeholder: true,
+    }
+  }
+  const ratio = natural.height / Math.max(1, natural.width)
+  let drawWidth = Math.min(natural.width, available)
+  let drawHeight = Math.max(1, Math.round(drawWidth * ratio))
+  if (drawHeight > maxHeight) {
+    drawHeight = maxHeight
+    drawWidth = Math.max(1, Math.round(drawHeight / ratio))
+  }
+  drawWidth = Math.max(1, Math.round(drawWidth))
+  return {
+    kind: 'image',
+    height: drawHeight,
+    indent: 0,
+    imageKey: key,
+    imageAlt: alt,
+    imageWidth: drawWidth,
+    placeholder: false,
+  }
+}
+
+/**
+ * 把一个公式片段的原图尺寸换算成正文里的显示尺寸。
+ *
+ * 公式图片是按 `MATH_FONT_SIZE × MATH_DPR` 渲染的，正文文字字号是 `fontSize`，
+ * 所以等比缩放到 `fontSize / (MATH_FONT_SIZE * MATH_DPR)`；超过 maxWidth /
+ * maxHeight 时再等比收进去，避免一个超大矩阵撑破窗口。
+ */
+function mathDrawSize(natural, fontSize, maxWidth, maxHeight) {
+  const ratio = fontSize / (MATH_FONT_SIZE * MATH_DPR)
+  let width = Math.max(1, natural.width * ratio)
+  let height = Math.max(1, natural.height * ratio)
+  if (width > maxWidth) {
+    const k = maxWidth / width
+    width *= k
+    height *= k
+  }
+  if (height > maxHeight) {
+    const k = maxHeight / height
+    width *= k
+    height *= k
+  }
+  return { width: Math.max(1, Math.round(width)), height: Math.max(1, Math.round(height)) }
+}
+
+/**
  * 计算一个回合（回答或追问）的排版。
  *
  * 每一回合是一个独立的「对话框」：上面一条标题（色条 + 标签），
@@ -642,18 +743,41 @@ export function lineIndexOfCaret(lines, caret) {
  * 然后每列单独折行、每行画一条横线。DSH 里的表格是真正的网格，
  * 这里至少要做到「列对齐 + 表头有底色 + 行之间有分隔线」。
  *
- * @param {{api:any, hdc:any, fonts:any}} ctx
+ * @param {{api:any, hdc:any, fonts:any, images?:any}} ctx
  * @param {number} scale
  * @param {number} areaWidth 正文可用宽度（物理像素）
  * @param {'answer'|'question'} kind
  * @param {string} text 正文
+ * @param {Array<{key:string, alt?:string}>} [turnImages] 这一回合附带的图片（截图等）
  * @returns {{ lines: Array<any>, totalHeight: number }}
  */
-function layoutTurn(ctx, scale, areaWidth, kind, text) {
+function layoutTurn(ctx, scale, areaWidth, kind, text, turnImages = []) {
   const { api, hdc, fonts } = ctx
   const bodySize = Math.round((kind === 'question' ? 13 : 14) * scale)
   const codeSize = Math.round(13 * scale)
-  const blocks = renderMarkdown(text)
+  const rawBlocks = renderMarkdown(text)
+  const blocks = []
+  for (const block of rawBlocks) {
+    if (block.kind === 'math' && ctx.images?.size(mathImageKey(block.math?.tex ?? '', true)) === undefined) {
+      // 公式图片还没渲染好（或渲染失败）：先用旧的 Unicode 近似文本兜底，
+      // 图片到了之后 main 会 repaint，下一帧自动换成分数/矩阵排版。
+      const converted = latexToText(block.math?.tex ?? '')
+      for (const part of converted.split('\n')) {
+        const line = part.trim()
+        if (line === '') continue
+        blocks.push({
+          kind: 'text',
+          runs: [{ text: line, bold: false, italic: false, code: false, strike: false, link: false }],
+          indent: 0,
+          level: 0,
+          marker: '',
+          mono: false,
+        })
+      }
+      continue
+    }
+    blocks.push(block)
+  }
   const out = []
   let y = 0
 
@@ -667,6 +791,37 @@ function layoutTurn(ctx, scale, areaWidth, kind, text) {
     if (block.kind === 'rule') {
       out.push({ kind: 'rule', y, height: Math.max(1, Math.round(1 * scale)) })
       y += Math.round(10 * scale)
+      continue
+    }
+
+    // 图片块：按原图比例折到正文宽度内（超高再压高度）。
+    if (block.kind === 'image') {
+      const placed = layoutImage(ctx, scale, areaWidth, block.image?.src ?? '', block.image?.alt ?? '')
+      y += Math.round(4 * scale)
+      out.push({ ...placed, y })
+      y += placed.height + Math.round(4 * scale)
+      continue
+    }
+
+    // 块级公式：用 KaTeX 渲染出的透明图片，居中放在正文宽度里。
+    if (block.kind === 'math') {
+      const tex = block.math?.tex ?? ''
+      const key = mathImageKey(tex, true)
+      const natural = ctx.images?.size(key)
+      if (natural !== undefined) {
+        const draw = mathDrawSize(natural, bodySize, areaWidth, Math.round(420 * scale))
+        const indent = Math.max(0, Math.round((areaWidth - draw.width) / 2))
+        y += Math.round(4 * scale)
+        out.push({
+          kind: 'math',
+          y,
+          height: draw.height,
+          indent,
+          imageKey: key,
+          imageWidth: draw.width,
+        })
+        y += draw.height + Math.round(6 * scale)
+      }
       continue
     }
 
@@ -707,6 +862,33 @@ function layoutTurn(ctx, scale, areaWidth, kind, text) {
       pieces.push({ text: block.marker, bold: false, italic: false, code: block.mono === true, strike: false, link: false })
     }
     for (const item of block.runs ?? []) {
+      if (item.math !== undefined) {
+        const tex = item.math?.tex ?? ''
+        const key = mathImageKey(tex, item.math?.display === true)
+        const natural = ctx.images?.size(key)
+        if (natural !== undefined) {
+          const draw = mathDrawSize(natural, size, Math.max(40, maxWidth), Math.round(180 * scale))
+          pieces.push({
+            text: '',
+            bold: item.bold === true || isHeading,
+            italic: item.italic === true,
+            code: false,
+            strike: item.strike === true,
+            link: item.link === true,
+            math: { key, width: draw.width, height: draw.height },
+          })
+        } else {
+          pieces.push({
+            text: latexToText(tex),
+            bold: item.bold === true || isHeading,
+            italic: item.italic === true,
+            code: item.code === true || isCode,
+            strike: item.strike === true,
+            link: item.link === true,
+          })
+        }
+        continue
+      }
       pieces.push({
         text: item.text,
         bold: item.bold === true || isHeading,
@@ -726,18 +908,33 @@ function layoutTurn(ctx, scale, areaWidth, kind, text) {
     })
 
     for (const visual of wrapped) {
+      let visualLineHeight = lineHeight
+      for (const piece of visual) {
+        if (piece.math !== undefined) {
+          visualLineHeight = Math.max(visualLineHeight, piece.math.height + Math.round(4 * scale))
+        }
+      }
       out.push({
         kind: block.kind,
         y,
-        height: lineHeight,
+        height: visualLineHeight,
         indent,
         runs: visual,
         isCode,
         quote: block.kind === 'quote',
       })
-      y += lineHeight
+      y += visualLineHeight
     }
     if (isCode) y += Math.round(2 * scale)
+  }
+
+  // 回合自带的图片（截图预览）排在正文后面。
+  for (const extra of Array.isArray(turnImages) ? turnImages : []) {
+    if (extra === null || extra === undefined || typeof extra.key !== 'string' || extra.key === '') continue
+    const placed = layoutImage(ctx, scale, areaWidth, extra.key, extra.alt ?? '')
+    y += Math.round(6 * scale)
+    out.push({ ...placed, y })
+    y += placed.height + Math.round(4 * scale)
   }
 
   return { lines: out, totalHeight: y }
@@ -769,13 +966,34 @@ function layoutTable(ctx, scale, areaWidth, rows) {
   const columnCount = rows.reduce((max, row) => Math.max(max, row.cells.length), 0)
   if (columnCount === 0) return { lines: [], height: 0 }
 
+  /** 量一个单元格里一组 run 的宽度（公式按图片宽度算，未就绪时按回退文本算）。 */
+  const measureRuns = (runs, cellFont) => {
+    let width = 0
+    for (const item of runs) {
+      if (item.math !== undefined) {
+        const key = mathImageKey(item.math.tex, item.math.display === true)
+        const naturalImage = ctx.images?.size(key)
+        if (naturalImage !== undefined) {
+          width += mathDrawSize(naturalImage, size, areaWidth, Math.round(180 * scale)).width
+        } else {
+          width += measureTextWidth(api, hdc, cellFont, latexToText(item.math.tex))
+        }
+      } else {
+        width += measureTextWidth(api, hdc, cellFont, item.text)
+      }
+    }
+    return width
+  }
+
   // 自然宽度：每一列最宽的那格。
   const natural = new Array(columnCount).fill(0)
   for (const row of rows) {
     for (let c = 0; c < columnCount; c++) {
-      const text = row.cells[c] ?? ''
-      if (text === '') continue
-      const width = measureTextWidth(api, hdc, row.header === true ? boldFont : font, text)
+      const runs = Array.isArray(row.cellRuns?.[c])
+        ? row.cellRuns[c]
+        : [{ text: row.cells[c] ?? '', bold: false, italic: false, code: true, strike: false, link: false }]
+      if (runs.length === 0) continue
+      const width = measureRuns(runs, row.header === true ? boldFont : font)
       natural[c] = Math.max(natural[c], width)
     }
   }
@@ -814,10 +1032,42 @@ function layoutTable(ctx, scale, areaWidth, rows) {
     const lineHeight = Math.max(Math.round(size * 1.5), Math.round(size + 4 * scale))
     // 每一列单独折行。
     const cellLines = []
+    const cellTops = []
+    const cellHeights = []
     let rowHeight = lineHeight
     for (let c = 0; c < columnCount; c++) {
-      const text = row.cells[c] ?? ''
-      const pieces = text === '' ? [] : [{ text, bold: row.header === true, italic: false, code: true, strike: false, link: false }]
+      const runs = Array.isArray(row.cellRuns?.[c])
+        ? row.cellRuns[c]
+        : [{ text: row.cells[c] ?? '', bold: false, italic: false, code: true, strike: false, link: false }]
+      const pieces = []
+      for (const item of runs) {
+        if (item.math !== undefined) {
+          const tex = item.math.tex
+          const key = mathImageKey(tex, item.math.display === true)
+          const naturalImage = ctx.images?.size(key)
+          if (naturalImage !== undefined) {
+            const draw = mathDrawSize(naturalImage, size, widths[c], Math.round(180 * scale))
+            pieces.push({
+              text: '', bold: false, italic: false, code: false, strike: false, link: false,
+              math: { key, width: draw.width, height: draw.height },
+            })
+          } else {
+            pieces.push({
+              text: latexToText(tex),
+              bold: row.header === true, italic: false, code: true, strike: false, link: false,
+            })
+          }
+          continue
+        }
+        pieces.push({
+          text: item.text,
+          bold: row.header === true || item.bold === true,
+          italic: item.italic === true,
+          code: true,
+          strike: item.strike === true,
+          link: item.link === true,
+        })
+      }
       const wrapped = wrapPieces(api, hdc, fonts, pieces, {
         size,
         family: FONT_MONO,
@@ -826,7 +1076,21 @@ function layoutTable(ctx, scale, areaWidth, rows) {
         blockWeight: row.header === true ? api.FW_BOLD : api.FW_NORMAL,
       })
       cellLines.push(wrapped)
-      rowHeight = Math.max(rowHeight, wrapped.length * lineHeight)
+      const tops = []
+      const heights = []
+      let cellHeight = 0
+      for (const visual of wrapped) {
+        let visualHeight = lineHeight
+        for (const run of visual) {
+          if (run.math !== undefined) visualHeight = Math.max(visualHeight, run.math.height + Math.round(4 * scale))
+        }
+        tops.push(cellHeight)
+        heights.push(visualHeight)
+        cellHeight += visualHeight
+      }
+      cellTops.push(tops)
+      cellHeights.push(heights)
+      rowHeight = Math.max(rowHeight, cellHeight)
     }
     lines.push({
       kind: 'table-row',
@@ -834,6 +1098,8 @@ function layoutTable(ctx, scale, areaWidth, rows) {
       height: rowHeight,
       header: row.header === true,
       cells: cellLines,
+      cellTops,
+      cellHeights,
       widths,
       columnCount,
     })
@@ -853,9 +1119,9 @@ function layoutTable(ctx, scale, areaWidth, rows) {
  *
  * @param {any} api
  * @param {any} hdc
- * @param {{line:any, left:number, top:number, right:number, scale:number}} options
+ * @param {{line:any, left:number, top:number, right:number, scale:number, images?:any, background?:{r:number,g:number,b:number}}} options
  */
-function drawTableRow(api, hdc, { line, left, top, right, scale }) {
+function drawTableRow(api, hdc, { line, left, top, right, scale, images, background }) {
   const cellPad = Math.round(6 * scale)
   const rowHeight = Math.round(line.height)
   const topRounded = Math.round(top)
@@ -877,11 +1143,29 @@ function drawTableRow(api, hdc, { line, left, top, right, scale }) {
   for (let c = 0; c < line.columnCount; c++) {
     const width = line.widths[c] ?? 0
     const cellLines = line.cells[c] ?? []
+    const cellLineTops = line.cellTops?.[c]
+    const cellLineHeights = line.cellHeights?.[c]
     const color = line.header === true ? THEME.tableHeaderText : THEME.text
+    const slotHeight = line.height / Math.max(1, cellLines.length)
     for (let li = 0; li < cellLines.length; li++) {
       const visual = cellLines[li]
-      const ly = topRounded + li * Math.round((line.height) / Math.max(1, cellLines.length))
+      const visualHeight = cellLineHeights?.[li] ?? slotHeight
+      const ly = topRounded + (cellLineTops?.[li] ?? li * slotHeight)
       for (const run of visual) {
+        if (run.math !== undefined) {
+          if (images !== undefined && images !== null) {
+            const mh = Math.round(run.math.height)
+            images.draw(hdc, run.math.key, {
+              left: Math.round(x + run.x),
+              top: Math.round(ly + Math.max(0, (visualHeight - mh) / 2)),
+              width: Math.round(run.width),
+              height: mh,
+              background: line.header === true ? colorParts(THEME.tableHeaderBg) : (background ?? colorParts(THEME.bg)),
+              radius: 0,
+            })
+          }
+          continue
+        }
         api.SetBkMode(hdc, api.TRANSPARENT)
         api.SetTextColor(hdc, color)
         const old = api.SelectObject(hdc, run.font)
@@ -895,7 +1179,7 @@ function drawTableRow(api, hdc, { line, left, top, right, scale }) {
               left: Math.round(x + run.x),
               top: Math.round(ly),
               right: Math.round(x + run.x + run.width + 2),
-              bottom: Math.round(ly + line.height / Math.max(1, cellLines.length)),
+              bottom: Math.round(ly + visualHeight),
             },
             api.DT_LEFT | api.DT_SINGLELINE | api.DT_VCENTER | api.DT_NOPREFIX,
           )
@@ -936,10 +1220,10 @@ function measureTextWidth(api, hdc, font, text) {
  *   - `{ type: 'turn', kind, ... }` 一个回合（回答或追问）
  *   - 回合之间还会插 `{ type: 'gap' }` 作为分隔
  *
- * @param {{api:any, hdc:any, fonts:any}} ctx
+ * @param {{api:any, hdc:any, fonts:any, images?:any}} ctx
  * @param {number} scale
  * @param {number} areaWidth 正文可用宽度（物理像素）
- * @param {Array<{kind:string, text:string}>} turns
+ * @param {Array<{kind:string, text:string, label?:string, images?:Array<{key:string, alt?:string}>}>} turns
  * @returns {{ items: Array<any>, totalHeight: number }}
  */
 export function layoutTurns(ctx, scale, areaWidth, turns) {
@@ -951,7 +1235,8 @@ export function layoutTurns(ctx, scale, areaWidth, turns) {
     const turn = list[i]
     const kind = turn?.kind === 'question' ? 'question' : 'answer'
     const text = typeof turn?.text === 'string' ? turn.text : ''
-    const flow = layoutTurn(ctx, scale, areaWidth, kind, text)
+    const turnImages = Array.isArray(turn?.images) ? turn.images : []
+    const flow = layoutTurn(ctx, scale, areaWidth, kind, text, turnImages)
     // 标题条高度：一行小字。
     const labelHeight = Math.round(20 * scale)
     const bodyPad = Math.round(8 * scale)
@@ -959,6 +1244,7 @@ export function layoutTurns(ctx, scale, areaWidth, turns) {
     const item = {
       type: 'turn',
       kind,
+      label: typeof turn?.label === 'string' ? turn.label : undefined,
       labelHeight,
       // 这一回合的顶边（相对正文区顶部）。绘制时用 item.y 定位卡片。
       y,
@@ -995,6 +1281,21 @@ function wrapPieces(api, hdc, fonts, pieces, options) {
   }
 
   for (const piece of pieces) {
+    if (piece.math !== undefined && piece.math !== null) {
+      const atom = piece.math
+      const width = Math.max(1, Math.round(atom.width))
+      if (x + width > maxWidth && x > 0) pushLine()
+      current.push({
+        text: '',
+        font: null,
+        x,
+        width,
+        link: piece.link === true,
+        math: { key: atom.key, width, height: Math.max(1, Math.round(atom.height)) },
+      })
+      x += width
+      continue
+    }
     const weight = piece.bold ? api.FW_BOLD : baseWeight
     const font = fonts.get(size, weight, piece.code ? FONT_MONO : family, piece.italic, piece.strike)
     // 用 Array.from 保留代理对，避免把 emoji 拆成半个码元
@@ -1016,7 +1317,7 @@ function wrapPieces(api, hdc, fonts, pieces, options) {
   return visualLines
 }
 
-export function drawPanel(api, hdc, { width, height, scale, fonts, state }) {
+export function drawPanel(api, hdc, { width, height, scale, fonts, state, images }) {
   const layout = layoutPanel(scale)
   const headerText = state.title ?? 'Quick Ask'
   const inset = Math.max(1, Math.round(scale))
@@ -1167,7 +1468,7 @@ export function drawPanel(api, hdc, { width, height, scale, fonts, state }) {
 
   const saved = api.SaveDC(hdc)
   api.IntersectClipRect(hdc, answerRect.left, answerRect.top, textRight, answerRect.bottom)
-  const turnFlow = layoutTurns({ api, hdc, fonts }, scale, textRight - answerRect.left, state.turns)
+  const turnFlow = layoutTurns({ api, hdc, fonts, images }, scale, textRight - answerRect.left, state.turns)
   const viewHeight = Math.max(1, answerRect.bottom - answerRect.top)
   const maxScroll = Math.max(0, turnFlow.totalHeight - viewHeight)
   const offset = Math.max(0, Math.min(state.scroll ?? 0, maxScroll))
@@ -1208,7 +1509,14 @@ export function drawPanel(api, hdc, { width, height, scale, fonts, state }) {
     fill(api, hdc, accentRect, accent)
 
     // 标题文字。
-    const labelText = isQuestion ? '我的追问' : answerIndex === 1 ? '回答' : `回答 ${answerIndex}`
+    const labelText =
+      typeof item.label === 'string' && item.label !== ''
+        ? item.label
+        : isQuestion
+          ? '我的追问'
+          : answerIndex === 1
+            ? '回答'
+            : `回答 ${answerIndex}`
     drawText(
       api,
       hdc,
@@ -1230,6 +1538,19 @@ export function drawPanel(api, hdc, { width, height, scale, fonts, state }) {
     for (const line of item.lines) {
       const ly = bodyTop + line.y
       if (ly + line.height < answerRect.top || ly > answerRect.bottom) continue
+      if (line.kind === 'math') {
+        if (images !== undefined && images !== null) {
+          images.draw(hdc, line.imageKey, {
+            left: bodyLeft + line.indent,
+            top: Math.round(ly),
+            width: line.imageWidth,
+            height: Math.round(line.height),
+            background: colorParts(bg),
+            radius: 0,
+          })
+        }
+        continue
+      }
       if (line.kind === 'rule') {
         const pen = api.CreatePen(0, 1, THEME.borderDim)
         const oldPen = api.SelectObject(hdc, pen)
@@ -1246,7 +1567,47 @@ export function drawPanel(api, hdc, { width, height, scale, fonts, state }) {
           top: ly,
           right: textRight - Math.round(8 * scale),
           scale,
+          images,
+          background: colorParts(bg),
         })
+        continue
+      }
+      if (line.kind === 'image') {
+        const imageLeft = bodyLeft + line.indent
+        if (line.placeholder === true) {
+          const rect = {
+            left: imageLeft,
+            top: Math.round(ly),
+            right: imageLeft + line.imageWidth,
+            bottom: Math.round(ly + line.height),
+          }
+          fillRound(api, hdc, rect, Math.round(6 * scale), THEME.codeBg, THEME.borderDim)
+          drawText(
+            api,
+            hdc,
+            fonts.get(Math.round(11 * scale), api.FW_NORMAL, FONT_UI),
+            line.imageAlt ? `图片：${line.imageAlt}` : '图片加载中…',
+            {
+              left: rect.left + Math.round(8 * scale),
+              top: rect.top,
+              right: rect.right - Math.round(8 * scale),
+              bottom: rect.bottom,
+            },
+            THEME.muted,
+            api.DT_LEFT | api.DT_VCENTER | api.DT_SINGLELINE | api.DT_END_ELLIPSIS | api.DT_NOPREFIX,
+          )
+          continue
+        }
+        if (images !== undefined && images !== null) {
+          images.draw(hdc, line.imageKey, {
+            left: imageLeft,
+            top: Math.round(ly),
+            width: line.imageWidth,
+            height: Math.round(line.height),
+            background: colorParts(bg),
+            radius: Math.round(6 * scale),
+          })
+        }
         continue
       }
       const color = line.quote === true ? THEME.muted : THEME.text
@@ -1271,6 +1632,20 @@ export function drawPanel(api, hdc, { width, height, scale, fonts, state }) {
       const baseX = bodyLeft + line.indent + (line.isCode === true ? Math.round(8 * scale) : 0) +
         (line.quote === true ? Math.round(8 * scale) : 0)
       for (const run of line.runs) {
+        if (run.math !== undefined) {
+          if (images !== undefined && images !== null) {
+            const mh = Math.round(run.math.height)
+            images.draw(hdc, run.math.key, {
+              left: Math.round(baseX + run.x),
+              top: Math.round(ly + Math.max(0, (line.height - mh) / 2)),
+              width: Math.round(run.width),
+              height: mh,
+              background: colorParts(bg),
+              radius: 0,
+            })
+          }
+          continue
+        }
         const runColor = run.link === true ? THEME.link : color
         api.SetBkMode(hdc, api.TRANSPARENT)
         api.SetTextColor(hdc, runColor)

@@ -32,6 +32,41 @@ export function run(text, style = {}) {
 /* LaTeX → 可读文本                                                     */
 /* ------------------------------------------------------------------ */
 
+/** `\begin{pmatrix}...\end{pmatrix}` 这类环境的括号。 */
+const LATEX_ENVIRONMENTS = {
+  pmatrix: ['(', ')'],
+  bmatrix: ['[', ']'],
+  Bmatrix: ['{', '}'],
+  vmatrix: ['|', '|'],
+  Vmatrix: ['‖', '‖'],
+  matrix: ['', ''],
+  cases: ['{', ''],
+  aligned: ['', ''],
+  align: ['', ''],
+  alignat: ['', ''],
+  gathered: ['', ''],
+  split: ['', ''],
+}
+
+/**
+ * 把矩阵环境压成一行可读文本：(1 0 0 ; 2 5 7 ; 3 4 8)。
+ * 行之间用 `;`，列之间用两个空格；不是排版，只是让它读得懂。
+ */
+function latexEnvironmentToText(name, body) {
+  const pair = LATEX_ENVIRONMENTS[name]
+  if (pair === undefined) return null
+  const rows = body.split(/\\\\/).map((row) =>
+    row.split('&').map((cell) => latexToText(cell.trim())),
+  )
+  const rendered = rows
+    .map((row) => row.join('  ').trim())
+    .filter((row) => row !== '')
+    .join(' ; ')
+  const [open, close] = pair
+  const text = rendered === '' ? '' : `${open} ${rendered} ${close}`.trim()
+  return text
+}
+
 const LATEX_SYMBOLS = [
   ['\\times', '×'], ['\\cdot', '·'], ['\\div', '÷'], ['\\pm', '±'], ['\\mp', '∓'],
   ['\\le', '≤'], ['\\leq', '≤'], ['\\ge', '≥'], ['\\geq', '≥'], ['\\ne', '≠'], ['\\neq', '≠'],
@@ -51,6 +86,14 @@ const LATEX_SYMBOLS = [
 /** 把一段 LaTeX 命令换成 Unicode 近似；不是排版，只是让它可读。 */
 export function latexToText(input) {
   let text = input
+  // \begin{pmatrix}...\end{pmatrix} 等环境 → 可读的一行（行间用 `;`）
+  text = text.replace(
+    /\\begin\{([A-Za-z*]+)\}(?:\[[^\]]*\])?(?:\{[^{}]*\})?([\s\S]*?)\\end\{\1\}/g,
+    (all, name, body) => {
+      const converted = latexEnvironmentToText(name, body)
+      return converted === null ? all : converted
+    },
+  )
   // \frac{a}{b} → (a)/(b)，最多处理两层嵌套
   for (let pass = 0; pass < 2; pass++) {
     text = text.replace(/\\frac\s*\{([^{}]*)\}\s*\{([^{}]*)\}/g, '($1)/($2)')
@@ -170,6 +213,26 @@ export function renderMarkdown(text) {
   let tableHasSeparator = false
 
   /**
+   * 正在收集的 `$$ ... $$` 块级公式（各行原文）。
+   * 行内 `stripMath` 只看单行，跨行的公式块会原样漏成源码，所以单独收。
+   * @type {string[] | null}
+   */
+  let mathBlock = null
+
+  /** 收尾一个 `$$ ... $$` 块：转成可读文本，每行一个普通文本块。 */
+  const flushMath = () => {
+    if (mathBlock === null) return
+    const body = mathBlock.join('\n')
+    mathBlock = null
+    const converted = latexToText(body)
+    for (const part of converted.split('\n')) {
+      const text = part.trim()
+      if (text === '') continue
+      lines.push({ kind: 'text', runs: [run(text)], indent: 0, level: 0, marker: '', mono: false })
+    }
+  }
+
+  /**
    * 收尾一张表。
    */
   const flushTable = () => {
@@ -197,6 +260,16 @@ export function renderMarkdown(text) {
   }
   for (const line of raw) {
     const trimmed = line.trimEnd()
+    const trimmedText = trimmed.trim()
+
+    // 块级公式：单独一行的 `$$` 开始，到下一个单独一行的 `$$` 结束。
+    // 中间的内容（可能是多行，比如矩阵）整体交给 latexToText。
+    // 注意：公式块内的内容原样收集，不再当围栏代码/表格解析。
+    if (mathBlock !== null) {
+      if (trimmedText === '$$') flushMath()
+      else mathBlock.push(line)
+      continue
+    }
 
     const fence = /^\s*```\s*([A-Za-z0-9_+#.-]*)\s*$/.exec(trimmed)
     if (fence !== null) {
@@ -220,6 +293,12 @@ export function renderMarkdown(text) {
         mono: true,
         lang: codeLang,
       })
+      continue
+    }
+
+    if (trimmedText === '$$') {
+      flushTable()
+      mathBlock = []
       continue
     }
 
@@ -348,6 +427,7 @@ export function renderMarkdown(text) {
   }
 
   flushTable()
+  flushMath()
   while (lines.length > 0 && lines[lines.length - 1].kind === 'blank') lines.pop()
   return lines
 }

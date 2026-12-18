@@ -104,13 +104,15 @@ export function parseInline(input) {
       runs.push(run(part.slice(1, -1), { code: true }))
       continue
     }
-    // 链接 [text](url) → 只显示 text，按链接样式
-    const pieces = part.split(/(\[[^\]]*\]\([^)]*\))/g)
+    // 链接 [text](url) → 只显示 text，按链接样式；
+    // 图片 ![alt](src) 在行内只显示 alt（整行独立的图片由 renderMarkdown 单独成块）。
+    const pieces = part.split(/(!?\[[^\]]*\]\([^)]*\))/g)
     for (const piece of pieces) {
       if (piece === '') continue
-      const link = /^\[([^\]]*)\]\(([^)]*)\)$/.exec(piece)
+      const link = /^(!?)\[([^\]]*)\]\(([^)]*)\)$/.exec(piece)
       if (link !== null) {
-        runs.push(run(link[1], { link: true }))
+        const label = link[2]
+        runs.push(run(link[1] === '!' ? (label === '' ? '图片' : label) : label, { link: true }))
         continue
       }
       // 粗体 / 斜体 / 删除线
@@ -245,6 +247,25 @@ export function renderMarkdown(text) {
       const last = lines[lines.length - 1]
       if (last !== undefined && last.kind !== 'blank') lines.push(BLANK())
       orderedIndex = 0
+      continue
+    }
+
+    // 单独占一行的图片：![alt](src) —— 交给绘制层当图片画。
+    // src 后可能带 markdown 的 title（"..." / '...'），去掉。
+    const image = /^\s*!\[([^\]]*)\]\(([^)\n]+?)\)\s*$/.exec(trimmed)
+    if (image !== null) {
+      lines.push({
+        kind: 'image',
+        runs: [],
+        indent: 0,
+        level: 0,
+        marker: '',
+        mono: false,
+        image: {
+          src: image[2].replace(/\s+["'][^"']*["']\s*$/, '').trim(),
+          alt: image[1].trim(),
+        },
+      })
       continue
     }
 

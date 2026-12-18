@@ -35,6 +35,7 @@
 | 对话区分 | 首问回答 / 我的追问 / 追问的回答各是一个独立对话框；DSH 对话历史里也按「提问 / 追问 N」分段 |
 | Markdown | 标题 / 列表 / 任务列表 / 引用 / 代码块 / 表格 / 行内样式；LaTeX 只做 Unicode 近似替换 |
 | 截图 | 工具条上点「截图」→ 胶囊收起、屏幕压暗 → **按住左键框选区域** → 松手截取 → 整块图片直接作为问题的一部分发给 Agent（不用自己上传） |
+| 图片显示 | 面板里能画图：截图提问的「我的截图」卡片顶部显示截图缩略图；回答里的 Markdown 图片 `![alt](本地路径 / http(s) / data: URI)` 也会下载/读取后画进卡片（PNG 解码器自己写，`companion/image.mjs`） |
 | 表格 | 识别表头行（第一行 + `---` 分隔行），表头加粗并铺底色，列按内容对齐并逐列折行，行下画分隔线 |
 | 底部按钮 | 复制 / 保留 / 放大 / 关闭 |
 | 最小化 | 头部「—」把面板收进任务栏；点任务栏按钮即可恢复，上一次的提问和回答都还在 |
@@ -101,6 +102,30 @@ DSH 侧的对话历史也做了分段：宿主给追问的 user 消息加 `## �
 > **另一个坑**：cmd 的 `set X=1 && cmd` 会把 `&&` 前那个空格留在值里
 > （值变成 `"1 "`），所以判断环境变量要 `String(v ?? '').trim() === '1'`，
 > 不能用 `=== '1'`。
+
+### 窗口里的图片是怎么显示的
+
+图片有两个来源，都走同一套渲染管线（`companion/image.mjs` + `paint.mjs` 的 `image` 行）：
+
+1. **截图提问**：框选完成后，那一轮提问的回合（`我的截图`）会挂一张缩略图；
+   原图仍然照常发给 Agent。
+2. **回答里的 Markdown 图片**：`![alt](src)` 单独成块。`src` 可以是本地绝对路径、
+   `file://`、`data:image/...;base64,...`，或 `http(s)://`（伴生进程直接拉取，
+   超时 10 秒、上限 16MB）。
+
+排版时先把图片按可用宽度等比缩放（超高时再缩到最大高度 360px），画的时候：
+
+- 先用 `decodePng()` 解码 PNG（自己写的解码器：IHDR/PLTE/tRNS/IDAT、位深 1/2/4/8/16、
+  colorType 0/2/3/4/6、filter 0..4；不做 interlace），缩放到目标尺寸；
+- 缩略图带圆角，圆角外沿用卡片底色混合，不会露出透明；
+- 图还没加载完时画一个占位块（圆角底 + 「图片加载中…」或 alt 文本），
+  加载完 `repaint()` 重画。
+
+> **踩过的坑**：把 BGRA 像素整块写进 koffi 分配的原生内存，再用
+> `SetDIBitsToDevice` 画到面板的 DC（不要用 GDI 的 `BitBlt` 从别的 DC 拷，
+> 源 DC 是 32bpp 分层 DIB，alpha 是 0，会画成一片黑）。位图头里 `biHeight`
+> 要写负值（top-down）。另外 `koffi.view` 在本机 Electron 下会直接崩，
+> 像素一律用 `koffi.encode` 搬。
 
 ### 追问区怎么画的
 
@@ -205,6 +230,7 @@ companion/selection.mjs  UIA / 剪贴板取词
 companion/gdiplus.mjs    GDI+ 抗锯齿圆角
 companion/screenshot.mjs 屏幕抓取 + 框选遮罩窗
 companion/png.mjs       最小 PNG 编码器（zlib deflate）
+companion/image.mjs      PNG 解码、缩放与绘制准备（图片显示）
 companion/devhost.mjs    独立测试台（假宿主）
 locale/             meta.title / meta.description
 docs/DESIGN.md      详细设计（关键决策与踩过的坑）
@@ -227,6 +253,9 @@ tools\node.cmd tools\asar-cat.mjs <path-in-asar>
 
 # 截图流水线自测（抓屏→框选→裁剪→PNG 编码，全自动）
 cmd /c "set ELECTRON_RUN_AS_NODE=1 && set DSH_QA_HOST_ENTRY=D:\DSH\resources\app.asar\dsh\index.js && set DSH_QA_ALLOW_BLACK=1 && ""D:\DSH\DeepSeek Harness.exe"" tools\shot-selftest.mjs"
+
+# PNG 解码器 + 图片 Markdown 解析自测（纯逻辑，不起界面）
+cmd /c "set ELECTRON_RUN_AS_NODE=1 && ""D:\DSH\DeepSeek Harness.exe"" tools\image-selftest.mjs"
 ```
 
 > 工具需要知道 DSH 装在哪。默认从 `DSH_NODE_EXECUTABLE` 的上级目录推断
@@ -267,6 +296,8 @@ cmd /c "set ELECTRON_RUN_AS_NODE=1 && set DSH_QA_HOST_ENTRY=D:\DSH\resources\app
 - **屏幕息屏 / 桌面未合成时抓屏是全黑**：抓屏走 `BitBlt`，
   息屏或远程会话没有合成器时拿不到真实像素（PowerShell 的 GDI+ 同款接口也一样黑）。
 - **截图不支持标注/马赛克**：只做矩形框选，没有画笔和撤销。
+- **图片显示目前只解码 PNG**：Markdown 图片如果是 JPEG/GIF/WebP 或隔行扫描 PNG，
+  会停在占位块（`图片：alt` / `图片加载中…`），不会显示；http(s) 图片直接由伴生进程拉取。
 - **原生 `/compact` 在某些 profile 被禁用**：billion-context 的 gate 会把
   `dsh-command-compact` / `dsh-compaction-basic` 置为 `disabled:true`，
   实际的上下文压缩由 billion-context 的 compress 工具完成。

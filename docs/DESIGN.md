@@ -162,6 +162,22 @@ UIA 的选区矩形在部分应用里缺失（记事本就只给 `text` + `pid`�
 - **抓屏可能全黑**：息屏、远程会话没有合成器时 `BitBlt` 拿不到真实像素。
   这是环境问题不是代码问题（同一台机器上曾抓到真实颜色）。
 
+### 8. 窗口显示图片：自写 PNG 解码 + SetDIBitsToDevice
+
+面板要能画图，有两个来源：截图提问的缩略图，以及回答里 Markdown 的 `![alt](src)`。
+
+| 决定 | 实现 | 为什么这么选 |
+|---|---|---|
+| 不引依赖 | `companion/image.mjs` 自己写 `decodePng()`：IHDR/PLTE/tRNS/IDAT、位深 1/2/4/8/16、colorType 0/2/3/4/6、filter 0..4 | 插件要求零运行时依赖；伴生进程是 Electron-as-node，`nativeImage` 用不了 |
+| 解码后缩放 | 面积平均 `resizeRgba()`，只做缩小或原尺寸 | 缩小不闪；显示宽度随面板宽变化，重排时重算 |
+| 圆角 | `compositeToBgra()` 先把 RGBA 合成到卡片底色上，圆角按覆盖率混进底色，输出 BGRA | 分层窗口只有一层 alpha，不能给图片挖洞；直接画成不透明像素最稳 |
+| 绘制 | `koffi.alloc` 原生内存 + `koffi.encode` 写 BGRA，再用 `SetDIBitsToDevice` 画到面板 DC | `BitBlt` 源是 32bpp 分层 DIB（alpha=0）会画黑；`koffi.view` 在本机 Electron 下会崩 |
+| 图片来源 | 本地绝对路径 / `file://` / `data:` URI / `http(s)://`（10s 超时、16MB 上限） | 回答里的图片地址常见这几种 |
+| 布局 | `layoutImage()` 先按可用宽度等比缩放，高度超 360 时再缩；未加载时占位（圆角底 + alt / 「图片加载中…」） | 流式回答先到文本、后到图片，不能等图才排版 |
+| 缓存 | `decoded` 上限 24 张、`prepared` 上限 32 份（按 `key|尺寸|底色|圆角` 缓存） | 每帧重绘不必重新解码与合成 |
+| 截图预览 | 截图 `onDone` 时把 PNG 存进 `images`，提问回合带 `images:[{key,alt}]`；新会话 `answer-start` 会清空 `turns`，所以 `pendingTurn` 先记下、`answer-start` 时补回 | 截图提问在 `answer-start` 之前就塞了「我的截图」回合 |
+| 加载 | `loadImageBytes()` 异步拉取，成功后 `images.set()` 并 `repaint()` | 网络/磁盘都是异步的 |
+
 ## 已知限制
 
 - **目标应用必须是前台窗口**：UIA 读的是 focused element，后台窗口里的选区读不到。
@@ -184,7 +200,9 @@ UIA 的选区矩形在部分应用里缺失（记事本就只给 `text` + `pid`�
 | `companion/gesture.mjs` | 划词手势识别 |
 | `companion/selection.mjs` | UIA / 剪贴板取词 |
 | `companion/screenshot.mjs` | 屏幕抓取 + 框选遮罩窗 |
+| `companion/image.mjs` | PNG 解码、缩放与绘制准备（图片显示） |
 | `companion/png.mjs` | 最小 PNG 编码器（zlib deflate） |
 | `companion/devhost.mjs` | 独立测试台（假宿主） |
 | `tools/screenshot.ps1` | 截屏工具（人工核对界面） |
 | `tools/shot-selftest.mjs` | 截图流水线自测（抓屏→框选→裁剪→PNG，全自动） |
+| `tools/image-selftest.mjs` | PNG 解码器 + 图片 Markdown 解析自测 |

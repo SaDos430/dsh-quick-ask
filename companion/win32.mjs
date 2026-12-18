@@ -373,10 +373,15 @@ export function createApi() {
     SetWindowRgn: user32.func('int __stdcall SetWindowRgn(void *hWnd, void *region, bool redraw)'),
     GetDpiForWindow: user32.func('uint32 __stdcall GetDpiForWindow(void *hWnd)'),
 
-    // ---- 截图 ----
+    // ---- 截图 / 图片 ----
     BitBlt: gdi32.func(
       'bool __stdcall BitBlt(void *hdcDest, int32_t xDest, int32_t yDest, int32_t wDest, int32_t hDest,' +
         ' void *hdcSrc, int32_t xSrc, int32_t ySrc, uint32 rop)',
+    ),
+    // 把一块 32bpp DIB 像素直接铺到 hdc 的指定位置（图片绘制用）。
+    SetDIBitsToDevice: gdi32.func(
+      'int __stdcall SetDIBitsToDevice(void *hdc, int32_t xDest, int32_t yDest, uint32_t w, uint32_t h,' +
+        ' int32_t xSrc, int32_t ySrc, uint32_t StartScan, uint32_t cLines, void *lpvBits, void *lpbmi, uint32_t ColorUse)',
     ),
     // 整屏像素搬进原生内存靠 koffi 的 encode（收 Uint8Array），不用 RtlMoveMemory。
 

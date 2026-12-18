@@ -137,6 +137,10 @@ plugin_manager(action="set_plugin", target="include:dsh-quick-ask", enabled=true
   ```
   `DSH_QA_HOST_ENTRY` 必须给（不然 koffi 找不到宿主入口）。抓屏在息屏/无合成器的
   机器上是全黑，这时要 `DSH_QA_ALLOW_BLACK=1` 才放行（值同样要 trim）。
+- PNG 解码器 + 图片 Markdown 解析自测（纯逻辑，不起界面）：
+  ```powershell
+  cmd /c "set ELECTRON_RUN_AS_NODE=1 && ""D:\DSH\DeepSeek Harness.exe"" tools\image-selftest.mjs"
+  ```
 
 ## 改文件时的坑
 
@@ -168,6 +172,9 @@ plugin_manager(action="set_plugin", target="include:dsh-quick-ask", enabled=true
 - **原生内存整块搬运用 `koffi.encode(ptr, 'uint8_t', bytes, len)`**，
   它收 `Uint8Array`（`companion/layered.mjs` 就是这么写的）。
   不要用 `RtlMoveMemory` / `koffi.load('ntdll.dll')`——路径不可靠。
+- **画图片用 `SetDIBitsToDevice`，别用 `BitBlt`。** 源是 32bpp 分层 DIB、
+  alpha=0，`BitBlt` 会画成一片黑；位图头 `biHeight` 写负值（top-down）。
+  像素合成（缩放、圆角、底色混合）在 JS 侧做完再整块搬过去。
 - `.ps1` 文件纯 ASCII（见硬约束 3）。
 
 ## 当前分支

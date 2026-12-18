@@ -71,6 +71,11 @@ export function rgb(r, g, b) {
   return ((b & 0xff) << 16) | ((g & 0xff) << 8) | (r & 0xff)
 }
 
+/** Win32 COLORREF → {r, g, b}（图片圆角混色用）。 */
+function colorParts(colorref) {
+  return { r: colorref & 0xff, g: (colorref >> 8) & 0xff, b: (colorref >> 16) & 0xff }
+}
+
 const FONT_UI = 'Microsoft YaHei UI'
 const FONT_MONO = 'Cascadia Mono'
 
@@ -659,6 +664,51 @@ export function lineIndexOfCaret(lines, caret) {
 }
 
 /**
+ * 排一张图片：按原图比例折进正文宽度；太高再压高度。
+ * 图片还没加载（或解码失败）时给一个占位块，等加载完重排即可。
+ *
+ * @param {{api:any, hdc:any, fonts:any, images?:any}} ctx
+ * @param {number} scale
+ * @param {number} maxWidth
+ * @param {string} key 图片键
+ * @param {string} alt
+ */
+function layoutImage(ctx, scale, maxWidth, key, alt) {
+  const store = ctx.images ?? null
+  const natural = store === null ? undefined : store.size(key)
+  const maxHeight = Math.round(360 * scale)
+  const available = Math.max(1, Math.round(maxWidth))
+  if (natural === undefined) {
+    return {
+      kind: 'image',
+      height: Math.round(56 * scale),
+      indent: 0,
+      imageKey: key,
+      imageAlt: alt,
+      imageWidth: Math.min(available, Math.round(280 * scale)),
+      placeholder: true,
+    }
+  }
+  const ratio = natural.height / Math.max(1, natural.width)
+  let drawWidth = Math.min(natural.width, available)
+  let drawHeight = Math.max(1, Math.round(drawWidth * ratio))
+  if (drawHeight > maxHeight) {
+    drawHeight = maxHeight
+    drawWidth = Math.max(1, Math.round(drawHeight / ratio))
+  }
+  drawWidth = Math.max(1, Math.round(drawWidth))
+  return {
+    kind: 'image',
+    height: drawHeight,
+    indent: 0,
+    imageKey: key,
+    imageAlt: alt,
+    imageWidth: drawWidth,
+    placeholder: false,
+  }
+}
+
+/**
  * 计算一个回合（回答或追问）的排版。
  *
  * 每一回合是一个独立的「对话框」：上面一条标题（色条 + 标签），
@@ -668,14 +718,15 @@ export function lineIndexOfCaret(lines, caret) {
  * 然后每列单独折行、每行画一条横线。DSH 里的表格是真正的网格，
  * 这里至少要做到「列对齐 + 表头有底色 + 行之间有分隔线」。
  *
- * @param {{api:any, hdc:any, fonts:any}} ctx
+ * @param {{api:any, hdc:any, fonts:any, images?:any}} ctx
  * @param {number} scale
  * @param {number} areaWidth 正文可用宽度（物理像素）
  * @param {'answer'|'question'} kind
  * @param {string} text 正文
+ * @param {Array<{key:string, alt?:string}>} [turnImages] 这一回合附带的图片（截图等）
  * @returns {{ lines: Array<any>, totalHeight: number }}
  */
-function layoutTurn(ctx, scale, areaWidth, kind, text) {
+function layoutTurn(ctx, scale, areaWidth, kind, text, turnImages = []) {
   const { api, hdc, fonts } = ctx
   const bodySize = Math.round((kind === 'question' ? 13 : 14) * scale)
   const codeSize = Math.round(13 * scale)
@@ -693,6 +744,15 @@ function layoutTurn(ctx, scale, areaWidth, kind, text) {
     if (block.kind === 'rule') {
       out.push({ kind: 'rule', y, height: Math.max(1, Math.round(1 * scale)) })
       y += Math.round(10 * scale)
+      continue
+    }
+
+    // 图片块：按原图比例折到正文宽度内（超高再压高度）。
+    if (block.kind === 'image') {
+      const placed = layoutImage(ctx, scale, areaWidth, block.image?.src ?? '', block.image?.alt ?? '')
+      y += Math.round(4 * scale)
+      out.push({ ...placed, y })
+      y += placed.height + Math.round(4 * scale)
       continue
     }
 
@@ -764,6 +824,15 @@ function layoutTurn(ctx, scale, areaWidth, kind, text) {
       y += lineHeight
     }
     if (isCode) y += Math.round(2 * scale)
+  }
+
+  // 回合自带的图片（截图预览）排在正文后面。
+  for (const extra of Array.isArray(turnImages) ? turnImages : []) {
+    if (extra === null || extra === undefined || typeof extra.key !== 'string' || extra.key === '') continue
+    const placed = layoutImage(ctx, scale, areaWidth, extra.key, extra.alt ?? '')
+    y += Math.round(6 * scale)
+    out.push({ ...placed, y })
+    y += placed.height + Math.round(4 * scale)
   }
 
   return { lines: out, totalHeight: y }
@@ -962,10 +1031,10 @@ function measureTextWidth(api, hdc, font, text) {
  *   - `{ type: 'turn', kind, ... }` 一个回合（回答或追问）
  *   - 回合之间还会插 `{ type: 'gap' }` 作为分隔
  *
- * @param {{api:any, hdc:any, fonts:any}} ctx
+ * @param {{api:any, hdc:any, fonts:any, images?:any}} ctx
  * @param {number} scale
  * @param {number} areaWidth 正文可用宽度（物理像素）
- * @param {Array<{kind:string, text:string}>} turns
+ * @param {Array<{kind:string, text:string, label?:string, images?:Array<{key:string, alt?:string}>}>} turns
  * @returns {{ items: Array<any>, totalHeight: number }}
  */
 export function layoutTurns(ctx, scale, areaWidth, turns) {
@@ -977,7 +1046,8 @@ export function layoutTurns(ctx, scale, areaWidth, turns) {
     const turn = list[i]
     const kind = turn?.kind === 'question' ? 'question' : 'answer'
     const text = typeof turn?.text === 'string' ? turn.text : ''
-    const flow = layoutTurn(ctx, scale, areaWidth, kind, text)
+    const turnImages = Array.isArray(turn?.images) ? turn.images : []
+    const flow = layoutTurn(ctx, scale, areaWidth, kind, text, turnImages)
     // 标题条高度：一行小字。
     const labelHeight = Math.round(20 * scale)
     const bodyPad = Math.round(8 * scale)
@@ -985,6 +1055,7 @@ export function layoutTurns(ctx, scale, areaWidth, turns) {
     const item = {
       type: 'turn',
       kind,
+      label: typeof turn?.label === 'string' ? turn.label : undefined,
       labelHeight,
       // 这一回合的顶边（相对正文区顶部）。绘制时用 item.y 定位卡片。
       y,
@@ -1042,7 +1113,7 @@ function wrapPieces(api, hdc, fonts, pieces, options) {
   return visualLines
 }
 
-export function drawPanel(api, hdc, { width, height, scale, fonts, state }) {
+export function drawPanel(api, hdc, { width, height, scale, fonts, state, images }) {
   const layout = layoutPanel(scale)
   const headerText = state.title ?? 'Quick Ask'
   const inset = Math.max(1, Math.round(scale))
@@ -1193,7 +1264,7 @@ export function drawPanel(api, hdc, { width, height, scale, fonts, state }) {
 
   const saved = api.SaveDC(hdc)
   api.IntersectClipRect(hdc, answerRect.left, answerRect.top, textRight, answerRect.bottom)
-  const turnFlow = layoutTurns({ api, hdc, fonts }, scale, textRight - answerRect.left, state.turns)
+  const turnFlow = layoutTurns({ api, hdc, fonts, images }, scale, textRight - answerRect.left, state.turns)
   const viewHeight = Math.max(1, answerRect.bottom - answerRect.top)
   const maxScroll = Math.max(0, turnFlow.totalHeight - viewHeight)
   const offset = Math.max(0, Math.min(state.scroll ?? 0, maxScroll))
@@ -1234,7 +1305,14 @@ export function drawPanel(api, hdc, { width, height, scale, fonts, state }) {
     fill(api, hdc, accentRect, accent)
 
     // 标题文字。
-    const labelText = isQuestion ? '我的追问' : answerIndex === 1 ? '回答' : `回答 ${answerIndex}`
+    const labelText =
+      typeof item.label === 'string' && item.label !== ''
+        ? item.label
+        : isQuestion
+          ? '我的追问'
+          : answerIndex === 1
+            ? '回答'
+            : `回答 ${answerIndex}`
     drawText(
       api,
       hdc,
@@ -1273,6 +1351,44 @@ export function drawPanel(api, hdc, { width, height, scale, fonts, state }) {
           right: textRight - Math.round(8 * scale),
           scale,
         })
+        continue
+      }
+      if (line.kind === 'image') {
+        const imageLeft = bodyLeft + line.indent
+        if (line.placeholder === true) {
+          const rect = {
+            left: imageLeft,
+            top: Math.round(ly),
+            right: imageLeft + line.imageWidth,
+            bottom: Math.round(ly + line.height),
+          }
+          fillRound(api, hdc, rect, Math.round(6 * scale), THEME.codeBg, THEME.borderDim)
+          drawText(
+            api,
+            hdc,
+            fonts.get(Math.round(11 * scale), api.FW_NORMAL, FONT_UI),
+            line.imageAlt ? `图片：${line.imageAlt}` : '图片加载中…',
+            {
+              left: rect.left + Math.round(8 * scale),
+              top: rect.top,
+              right: rect.right - Math.round(8 * scale),
+              bottom: rect.bottom,
+            },
+            THEME.muted,
+            api.DT_LEFT | api.DT_VCENTER | api.DT_SINGLELINE | api.DT_END_ELLIPSIS | api.DT_NOPREFIX,
+          )
+          continue
+        }
+        if (images !== undefined && images !== null) {
+          images.draw(hdc, line.imageKey, {
+            left: imageLeft,
+            top: Math.round(ly),
+            width: line.imageWidth,
+            height: Math.round(line.height),
+            background: colorParts(bg),
+            radius: Math.round(6 * scale),
+          })
+        }
         continue
       }
       const color = line.quote === true ? THEME.muted : THEME.text

@@ -18,6 +18,7 @@ import { createWindowKit, runLoop } from './window.mjs'
 import { createGestureDetector } from './gesture.mjs'
 import { createSelectionReader, readClassName, readClipboardText } from './selection.mjs'
 import { createScreenshotKit } from './screenshot.mjs'
+import { createImageStore, loadImageBytes } from './image.mjs'
 import { createFontCache, drawPanel, drawToolbar, layoutPanel, layoutToolbar, panelHitTest, panelIsClickable, setGdiplus, toolbarHitTest } from './paint.mjs'
 
 import { createGdiplus } from './gdiplus.mjs'
@@ -41,6 +42,8 @@ try {
 
 const kit = createWindowKit(api)
 const fonts = createFontCache(api)
+/** 图片仓库：截图预览 + 回答里的 Markdown 图片。 */
+const images = createImageStore(api)
 const reader = createSelectionReader(api)
 /** 截图：抓屏 → 冻结 → 拖选区 → 裁成 PNG。 */
 const screenshot = createScreenshotKit(api, kit, { log, fonts })
@@ -204,6 +207,14 @@ const panel = {
    * 要能看到上一次的提问和回答。
    */
   minimized: false,
+  /**
+   * 等待宿主的 answer-start 时先记下的提问回合。
+   *
+   * 新会话的 answer-start 会把 turns 整个清空（同一会话追问才追加），
+   * 截图提问就是在 answer-start 之前先塞了「我的截图」回合，
+   * 不记在这里就会被清掉。answer-start 时补回 turns。
+   */
+  pendingTurn: undefined,
 }
 
 /**
@@ -229,6 +240,36 @@ function answerPlainText() {
     .filter((turn) => turn.kind === 'answer')
     .map((turn) => turn.text)
     .join('\n\n')
+}
+
+/**
+ * 回答文本里的 Markdown 图片（`![alt](src)`）地址。
+ * 每个地址只请求一次，成功解码后重绘面板。
+ */
+const requestedImages = new Set()
+
+/** 扫描一个回合里的 Markdown 图片并异步加载。 */
+function requestTurnImages(turn) {
+  if (turn === undefined || turn === null || typeof turn.text !== 'string') return
+  const pattern = /!\[[^\]]*\]\(([^)\n]+?)\)/g
+  let match
+  while ((match = pattern.exec(turn.text)) !== null) {
+    const src = match[1].replace(/\s+["'][^"']*["']\s*$/, '').trim()
+    if (src === '' || requestedImages.has(src) || images.has(src)) continue
+    requestedImages.add(src)
+    void loadMarkdownImage(src)
+  }
+}
+
+async function loadMarkdownImage(src) {
+  try {
+    const bytes = await loadImageBytes(src)
+    images.set(src, bytes)
+    log(`image loaded ${src.slice(0, 80)}`)
+    answerWindow?.repaint()
+  } catch (error) {
+    log(`image load failed (${src.slice(0, 80)}): ${error instanceof Error ? error.message : String(error)}`)
+  }
 }
 
 
@@ -346,6 +387,12 @@ function dispatchHostMessage(message) {
       panel.visible = true
       // 面板可能正收在任务栏里：答案进来了要把它叫回来。
       panel.minimized = false
+      // 新会话会清空 turns：把 answer-start 之前先塞进去的提问回合
+      // （截图提问）补回来。
+      if (panel.pendingTurn !== undefined) {
+        panel.turns.push(panel.pendingTurn)
+        panel.pendingTurn = undefined
+      }
       // 开一个新的「回答」回合，正文往它里面流。
       panel.turns.push({ kind: 'answer', text: '' })
       showPanel()
@@ -353,7 +400,10 @@ function dispatchHostMessage(message) {
     }
     case 'delta': {
       const turn = currentAnswerTurn()
-      if (turn !== undefined) turn.text += message.text ?? ''
+      if (turn !== undefined) {
+        turn.text += message.text ?? ''
+        requestTurnImages(turn)
+      }
       panel.status = '正在思考…'
       answerWindow?.repaint()
       break
@@ -584,7 +634,7 @@ const answerWindow = kit.create({
     log('panel restored from taskbar')
   },
   onPaint({ hdc, width, height }) {
-    drawPanel(api, hdc, { width, height, scale: panelScale(), fonts, state: panel })
+    drawPanel(api, hdc, { width, height, scale: panelScale(), fonts, state: panel, images })
   },
   onHitTest(point) {
     // 只在头部返回 HTCAPTION 交给系统拖动；边缘缩放由我们在客户区自己处理
@@ -1280,6 +1330,7 @@ function beginNewQuery(header) {
   panel.inputLayout = null
   panel.inputFocused = false
   panel.turns = []
+  panel.pendingTurn = undefined
   panel.status = '正在思考…'
   panel.error = false
   panel.scroll = 0
@@ -1306,6 +1357,21 @@ async function onScreenshotFromToolbar() {
   const started = screenshot.start({
     onDone(result) {
       beginNewQuery(`屏幕截图 ${result.width}×${result.height}`)
+      // 把这张截图解码进内存，在「我的截图」回合里直接显示。
+      const shotKey = `shot:${Date.now()}-${Math.random().toString(36).slice(2, 8)}`
+      try {
+        images.set(shotKey, result.png)
+      } catch (error) {
+        log(`screenshot preview decode failed: ${error instanceof Error ? error.message : String(error)}`)
+      }
+      const turn = {
+        kind: 'question',
+        label: '我的截图',
+        text: contextText,
+        images: [{ key: shotKey, alt: '屏幕截图' }],
+      }
+      panel.turns.push(turn)
+      panel.pendingTurn = turn
       send({
         type: 'ask',
         requestId: `${Date.now()}-${Math.random().toString(36).slice(2, 8)}`,
@@ -1344,7 +1410,9 @@ function onFollowupFromToolbar() {
   }
   panel.selection = text.length > 400 ? `${text.slice(0, 400)}…` : text
   // 和输入框追问一样，先把「我问了什么」摆进对话里，别等回答回来才显示。
-  panel.turns.push({ kind: 'question', text })
+  const turn = { kind: 'question', text }
+  panel.turns.push(turn)
+  requestTurnImages(turn)
   panel.status = '正在思考…'
   panel.error = false
   panel.scroll = 0
@@ -1388,7 +1456,9 @@ function submitFollowup() {
   panel.inputLayout = null
   // 立刻把这条追问记进对话里：不等回答回来，面板上就该能看到「我问了什么」。
   // 后面宿主回的 answer-start 会再追加一个回答回合。
-  panel.turns.push({ kind: 'question', text: question })
+  const turn = { kind: 'question', text: question }
+  panel.turns.push(turn)
+  requestTurnImages(turn)
   panel.status = '正在思考…'
   send({
     type: 'ask',

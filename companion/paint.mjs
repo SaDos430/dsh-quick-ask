@@ -6,7 +6,8 @@
  */
 
 import { wideString } from './win32.mjs'
-import { renderMarkdown } from './markdown.mjs'
+import { latexToText, renderMarkdown } from './markdown.mjs'
+import { MATH_DPR, MATH_FONT_SIZE, mathImageKey } from './mathtex.mjs'
 
 /**
  * 配色：纯黑底、白字、浅灰边框（用户指定）。
@@ -709,6 +710,30 @@ function layoutImage(ctx, scale, maxWidth, key, alt) {
 }
 
 /**
+ * 把一个公式片段的原图尺寸换算成正文里的显示尺寸。
+ *
+ * 公式图片是按 `MATH_FONT_SIZE × MATH_DPR` 渲染的，正文文字字号是 `fontSize`，
+ * 所以等比缩放到 `fontSize / (MATH_FONT_SIZE * MATH_DPR)`；超过 maxWidth /
+ * maxHeight 时再等比收进去，避免一个超大矩阵撑破窗口。
+ */
+function mathDrawSize(natural, fontSize, maxWidth, maxHeight) {
+  const ratio = fontSize / (MATH_FONT_SIZE * MATH_DPR)
+  let width = Math.max(1, natural.width * ratio)
+  let height = Math.max(1, natural.height * ratio)
+  if (width > maxWidth) {
+    const k = maxWidth / width
+    width *= k
+    height *= k
+  }
+  if (height > maxHeight) {
+    const k = maxHeight / height
+    width *= k
+    height *= k
+  }
+  return { width: Math.max(1, Math.round(width)), height: Math.max(1, Math.round(height)) }
+}
+
+/**
  * 计算一个回合（回答或追问）的排版。
  *
  * 每一回合是一个独立的「对话框」：上面一条标题（色条 + 标签），
@@ -730,7 +755,29 @@ function layoutTurn(ctx, scale, areaWidth, kind, text, turnImages = []) {
   const { api, hdc, fonts } = ctx
   const bodySize = Math.round((kind === 'question' ? 13 : 14) * scale)
   const codeSize = Math.round(13 * scale)
-  const blocks = renderMarkdown(text)
+  const rawBlocks = renderMarkdown(text)
+  const blocks = []
+  for (const block of rawBlocks) {
+    if (block.kind === 'math' && ctx.images?.size(mathImageKey(block.math?.tex ?? '', true)) === undefined) {
+      // 公式图片还没渲染好（或渲染失败）：先用旧的 Unicode 近似文本兜底，
+      // 图片到了之后 main 会 repaint，下一帧自动换成分数/矩阵排版。
+      const converted = latexToText(block.math?.tex ?? '')
+      for (const part of converted.split('\n')) {
+        const line = part.trim()
+        if (line === '') continue
+        blocks.push({
+          kind: 'text',
+          runs: [{ text: line, bold: false, italic: false, code: false, strike: false, link: false }],
+          indent: 0,
+          level: 0,
+          marker: '',
+          mono: false,
+        })
+      }
+      continue
+    }
+    blocks.push(block)
+  }
   const out = []
   let y = 0
 
@@ -753,6 +800,28 @@ function layoutTurn(ctx, scale, areaWidth, kind, text, turnImages = []) {
       y += Math.round(4 * scale)
       out.push({ ...placed, y })
       y += placed.height + Math.round(4 * scale)
+      continue
+    }
+
+    // 块级公式：用 KaTeX 渲染出的透明图片，居中放在正文宽度里。
+    if (block.kind === 'math') {
+      const tex = block.math?.tex ?? ''
+      const key = mathImageKey(tex, true)
+      const natural = ctx.images?.size(key)
+      if (natural !== undefined) {
+        const draw = mathDrawSize(natural, bodySize, areaWidth, Math.round(420 * scale))
+        const indent = Math.max(0, Math.round((areaWidth - draw.width) / 2))
+        y += Math.round(4 * scale)
+        out.push({
+          kind: 'math',
+          y,
+          height: draw.height,
+          indent,
+          imageKey: key,
+          imageWidth: draw.width,
+        })
+        y += draw.height + Math.round(6 * scale)
+      }
       continue
     }
 
@@ -793,6 +862,33 @@ function layoutTurn(ctx, scale, areaWidth, kind, text, turnImages = []) {
       pieces.push({ text: block.marker, bold: false, italic: false, code: block.mono === true, strike: false, link: false })
     }
     for (const item of block.runs ?? []) {
+      if (item.math !== undefined) {
+        const tex = item.math?.tex ?? ''
+        const key = mathImageKey(tex, item.math?.display === true)
+        const natural = ctx.images?.size(key)
+        if (natural !== undefined) {
+          const draw = mathDrawSize(natural, size, Math.max(40, maxWidth), Math.round(180 * scale))
+          pieces.push({
+            text: '',
+            bold: item.bold === true || isHeading,
+            italic: item.italic === true,
+            code: false,
+            strike: item.strike === true,
+            link: item.link === true,
+            math: { key, width: draw.width, height: draw.height },
+          })
+        } else {
+          pieces.push({
+            text: latexToText(tex),
+            bold: item.bold === true || isHeading,
+            italic: item.italic === true,
+            code: item.code === true || isCode,
+            strike: item.strike === true,
+            link: item.link === true,
+          })
+        }
+        continue
+      }
       pieces.push({
         text: item.text,
         bold: item.bold === true || isHeading,
@@ -812,16 +908,22 @@ function layoutTurn(ctx, scale, areaWidth, kind, text, turnImages = []) {
     })
 
     for (const visual of wrapped) {
+      let visualLineHeight = lineHeight
+      for (const piece of visual) {
+        if (piece.math !== undefined) {
+          visualLineHeight = Math.max(visualLineHeight, piece.math.height + Math.round(4 * scale))
+        }
+      }
       out.push({
         kind: block.kind,
         y,
-        height: lineHeight,
+        height: visualLineHeight,
         indent,
         runs: visual,
         isCode,
         quote: block.kind === 'quote',
       })
-      y += lineHeight
+      y += visualLineHeight
     }
     if (isCode) y += Math.round(2 * scale)
   }
@@ -864,13 +966,34 @@ function layoutTable(ctx, scale, areaWidth, rows) {
   const columnCount = rows.reduce((max, row) => Math.max(max, row.cells.length), 0)
   if (columnCount === 0) return { lines: [], height: 0 }
 
+  /** 量一个单元格里一组 run 的宽度（公式按图片宽度算，未就绪时按回退文本算）。 */
+  const measureRuns = (runs, cellFont) => {
+    let width = 0
+    for (const item of runs) {
+      if (item.math !== undefined) {
+        const key = mathImageKey(item.math.tex, item.math.display === true)
+        const naturalImage = ctx.images?.size(key)
+        if (naturalImage !== undefined) {
+          width += mathDrawSize(naturalImage, size, areaWidth, Math.round(180 * scale)).width
+        } else {
+          width += measureTextWidth(api, hdc, cellFont, latexToText(item.math.tex))
+        }
+      } else {
+        width += measureTextWidth(api, hdc, cellFont, item.text)
+      }
+    }
+    return width
+  }
+
   // 自然宽度：每一列最宽的那格。
   const natural = new Array(columnCount).fill(0)
   for (const row of rows) {
     for (let c = 0; c < columnCount; c++) {
-      const text = row.cells[c] ?? ''
-      if (text === '') continue
-      const width = measureTextWidth(api, hdc, row.header === true ? boldFont : font, text)
+      const runs = Array.isArray(row.cellRuns?.[c])
+        ? row.cellRuns[c]
+        : [{ text: row.cells[c] ?? '', bold: false, italic: false, code: true, strike: false, link: false }]
+      if (runs.length === 0) continue
+      const width = measureRuns(runs, row.header === true ? boldFont : font)
       natural[c] = Math.max(natural[c], width)
     }
   }
@@ -909,10 +1032,42 @@ function layoutTable(ctx, scale, areaWidth, rows) {
     const lineHeight = Math.max(Math.round(size * 1.5), Math.round(size + 4 * scale))
     // 每一列单独折行。
     const cellLines = []
+    const cellTops = []
+    const cellHeights = []
     let rowHeight = lineHeight
     for (let c = 0; c < columnCount; c++) {
-      const text = row.cells[c] ?? ''
-      const pieces = text === '' ? [] : [{ text, bold: row.header === true, italic: false, code: true, strike: false, link: false }]
+      const runs = Array.isArray(row.cellRuns?.[c])
+        ? row.cellRuns[c]
+        : [{ text: row.cells[c] ?? '', bold: false, italic: false, code: true, strike: false, link: false }]
+      const pieces = []
+      for (const item of runs) {
+        if (item.math !== undefined) {
+          const tex = item.math.tex
+          const key = mathImageKey(tex, item.math.display === true)
+          const naturalImage = ctx.images?.size(key)
+          if (naturalImage !== undefined) {
+            const draw = mathDrawSize(naturalImage, size, widths[c], Math.round(180 * scale))
+            pieces.push({
+              text: '', bold: false, italic: false, code: false, strike: false, link: false,
+              math: { key, width: draw.width, height: draw.height },
+            })
+          } else {
+            pieces.push({
+              text: latexToText(tex),
+              bold: row.header === true, italic: false, code: true, strike: false, link: false,
+            })
+          }
+          continue
+        }
+        pieces.push({
+          text: item.text,
+          bold: row.header === true || item.bold === true,
+          italic: item.italic === true,
+          code: true,
+          strike: item.strike === true,
+          link: item.link === true,
+        })
+      }
       const wrapped = wrapPieces(api, hdc, fonts, pieces, {
         size,
         family: FONT_MONO,
@@ -921,7 +1076,21 @@ function layoutTable(ctx, scale, areaWidth, rows) {
         blockWeight: row.header === true ? api.FW_BOLD : api.FW_NORMAL,
       })
       cellLines.push(wrapped)
-      rowHeight = Math.max(rowHeight, wrapped.length * lineHeight)
+      const tops = []
+      const heights = []
+      let cellHeight = 0
+      for (const visual of wrapped) {
+        let visualHeight = lineHeight
+        for (const run of visual) {
+          if (run.math !== undefined) visualHeight = Math.max(visualHeight, run.math.height + Math.round(4 * scale))
+        }
+        tops.push(cellHeight)
+        heights.push(visualHeight)
+        cellHeight += visualHeight
+      }
+      cellTops.push(tops)
+      cellHeights.push(heights)
+      rowHeight = Math.max(rowHeight, cellHeight)
     }
     lines.push({
       kind: 'table-row',
@@ -929,6 +1098,8 @@ function layoutTable(ctx, scale, areaWidth, rows) {
       height: rowHeight,
       header: row.header === true,
       cells: cellLines,
+      cellTops,
+      cellHeights,
       widths,
       columnCount,
     })
@@ -948,9 +1119,9 @@ function layoutTable(ctx, scale, areaWidth, rows) {
  *
  * @param {any} api
  * @param {any} hdc
- * @param {{line:any, left:number, top:number, right:number, scale:number}} options
+ * @param {{line:any, left:number, top:number, right:number, scale:number, images?:any, background?:{r:number,g:number,b:number}}} options
  */
-function drawTableRow(api, hdc, { line, left, top, right, scale }) {
+function drawTableRow(api, hdc, { line, left, top, right, scale, images, background }) {
   const cellPad = Math.round(6 * scale)
   const rowHeight = Math.round(line.height)
   const topRounded = Math.round(top)
@@ -972,11 +1143,29 @@ function drawTableRow(api, hdc, { line, left, top, right, scale }) {
   for (let c = 0; c < line.columnCount; c++) {
     const width = line.widths[c] ?? 0
     const cellLines = line.cells[c] ?? []
+    const cellLineTops = line.cellTops?.[c]
+    const cellLineHeights = line.cellHeights?.[c]
     const color = line.header === true ? THEME.tableHeaderText : THEME.text
+    const slotHeight = line.height / Math.max(1, cellLines.length)
     for (let li = 0; li < cellLines.length; li++) {
       const visual = cellLines[li]
-      const ly = topRounded + li * Math.round((line.height) / Math.max(1, cellLines.length))
+      const visualHeight = cellLineHeights?.[li] ?? slotHeight
+      const ly = topRounded + (cellLineTops?.[li] ?? li * slotHeight)
       for (const run of visual) {
+        if (run.math !== undefined) {
+          if (images !== undefined && images !== null) {
+            const mh = Math.round(run.math.height)
+            images.draw(hdc, run.math.key, {
+              left: Math.round(x + run.x),
+              top: Math.round(ly + Math.max(0, (visualHeight - mh) / 2)),
+              width: Math.round(run.width),
+              height: mh,
+              background: line.header === true ? colorParts(THEME.tableHeaderBg) : (background ?? colorParts(THEME.bg)),
+              radius: 0,
+            })
+          }
+          continue
+        }
         api.SetBkMode(hdc, api.TRANSPARENT)
         api.SetTextColor(hdc, color)
         const old = api.SelectObject(hdc, run.font)
@@ -990,7 +1179,7 @@ function drawTableRow(api, hdc, { line, left, top, right, scale }) {
               left: Math.round(x + run.x),
               top: Math.round(ly),
               right: Math.round(x + run.x + run.width + 2),
-              bottom: Math.round(ly + line.height / Math.max(1, cellLines.length)),
+              bottom: Math.round(ly + visualHeight),
             },
             api.DT_LEFT | api.DT_SINGLELINE | api.DT_VCENTER | api.DT_NOPREFIX,
           )
@@ -1092,6 +1281,21 @@ function wrapPieces(api, hdc, fonts, pieces, options) {
   }
 
   for (const piece of pieces) {
+    if (piece.math !== undefined && piece.math !== null) {
+      const atom = piece.math
+      const width = Math.max(1, Math.round(atom.width))
+      if (x + width > maxWidth && x > 0) pushLine()
+      current.push({
+        text: '',
+        font: null,
+        x,
+        width,
+        link: piece.link === true,
+        math: { key: atom.key, width, height: Math.max(1, Math.round(atom.height)) },
+      })
+      x += width
+      continue
+    }
     const weight = piece.bold ? api.FW_BOLD : baseWeight
     const font = fonts.get(size, weight, piece.code ? FONT_MONO : family, piece.italic, piece.strike)
     // 用 Array.from 保留代理对，避免把 emoji 拆成半个码元
@@ -1334,6 +1538,19 @@ export function drawPanel(api, hdc, { width, height, scale, fonts, state, images
     for (const line of item.lines) {
       const ly = bodyTop + line.y
       if (ly + line.height < answerRect.top || ly > answerRect.bottom) continue
+      if (line.kind === 'math') {
+        if (images !== undefined && images !== null) {
+          images.draw(hdc, line.imageKey, {
+            left: bodyLeft + line.indent,
+            top: Math.round(ly),
+            width: line.imageWidth,
+            height: Math.round(line.height),
+            background: colorParts(bg),
+            radius: 0,
+          })
+        }
+        continue
+      }
       if (line.kind === 'rule') {
         const pen = api.CreatePen(0, 1, THEME.borderDim)
         const oldPen = api.SelectObject(hdc, pen)
@@ -1350,6 +1567,8 @@ export function drawPanel(api, hdc, { width, height, scale, fonts, state, images
           top: ly,
           right: textRight - Math.round(8 * scale),
           scale,
+          images,
+          background: colorParts(bg),
         })
         continue
       }
@@ -1413,6 +1632,20 @@ export function drawPanel(api, hdc, { width, height, scale, fonts, state, images
       const baseX = bodyLeft + line.indent + (line.isCode === true ? Math.round(8 * scale) : 0) +
         (line.quote === true ? Math.round(8 * scale) : 0)
       for (const run of line.runs) {
+        if (run.math !== undefined) {
+          if (images !== undefined && images !== null) {
+            const mh = Math.round(run.math.height)
+            images.draw(hdc, run.math.key, {
+              left: Math.round(baseX + run.x),
+              top: Math.round(ly + Math.max(0, (line.height - mh) / 2)),
+              width: Math.round(run.width),
+              height: mh,
+              background: colorParts(bg),
+              radius: 0,
+            })
+          }
+          continue
+        }
         const runColor = run.link === true ? THEME.link : color
         api.SetBkMode(hdc, api.TRANSPARENT)
         api.SetTextColor(hdc, runColor)

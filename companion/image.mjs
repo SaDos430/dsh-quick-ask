@@ -308,8 +308,8 @@ export function createImageStore(api) {
   const decoded = new Map()
   /** 准备好可以直接给 GDI 看的原生缓冲。 */
   const prepared = new Map()
-  const MAX_DECODED = 24
-  const MAX_PREPARED = 32
+  const MAX_DECODED = 64
+  const MAX_PREPARED = 96
 
   const freePrepared = (entry) => {
     try {
@@ -318,6 +318,17 @@ export function createImageStore(api) {
     } catch {
       /* ignore */
     }
+  }
+
+  /**
+   * 选一个要被淘汰的键：优先淘汰非公式图片，公式图片留到最后。
+   * 一条数学回答里经常有几十个行内公式，不能刚渲染完就被截图挤掉。
+   */
+  const pickVictim = (map) => {
+    for (const key of map.keys()) {
+      if (!String(key).startsWith('math:')) return key
+    }
+    return map.keys().next().value
   }
 
   /**
@@ -354,7 +365,7 @@ export function createImageStore(api) {
     const entry = { width, height, bits, bmi }
     prepared.set(cacheKey, entry)
     while (prepared.size > MAX_PREPARED) {
-      const oldestKey = prepared.keys().next().value
+      const oldestKey = pickVictim(prepared)
       const oldest = prepared.get(oldestKey)
       prepared.delete(oldestKey)
       if (oldest !== undefined) freePrepared(oldest)
@@ -373,8 +384,7 @@ export function createImageStore(api) {
       decoded.delete(key)
       decoded.set(key, image)
       while (decoded.size > MAX_DECODED) {
-        const first = decoded.keys().next().value
-        decoded.delete(first)
+        decoded.delete(pickVictim(decoded))
       }
       return image
     },

@@ -19,6 +19,7 @@ import { createGestureDetector } from './gesture.mjs'
 import { createSelectionReader, readClassName, readClipboardText } from './selection.mjs'
 import { createScreenshotKit } from './screenshot.mjs'
 import { createImageStore, loadImageBytes } from './image.mjs'
+import { collectMathItems, renderMathBatch } from './mathtex.mjs'
 import { createFontCache, drawPanel, drawToolbar, layoutPanel, layoutToolbar, panelHitTest, panelIsClickable, setGdiplus, toolbarHitTest } from './paint.mjs'
 
 import { createGdiplus } from './gdiplus.mjs'
@@ -272,6 +273,50 @@ async function loadMarkdownImage(src) {
   }
 }
 
+/** 已请求过渲染的公式键；同一个公式不重复启动 Edge。 */
+const requestedMath = new Set()
+
+/**
+ * 扫描回答里的公式并用 KaTeX 渲染成透明 PNG。
+ * 渲染在后台进行，完成后塞进图片仓库并重绘；渲染失败则布局层自动回退成
+ * latexToText 的 Unicode 近似，不会让回答消失。
+ */
+function requestTurnMath(turn) {
+  if (turn === undefined || turn === null || typeof turn.text !== 'string') return
+  const items = collectMathItems(turn.text)
+  const missing = []
+  for (const item of items) {
+    if (images.has(item.key) || requestedMath.has(item.key)) continue
+    requestedMath.add(item.key)
+    missing.push(item)
+  }
+  if (missing.length === 0) return
+  void (async () => {
+    let rendered = []
+    try {
+      rendered = await renderMathBatch(missing)
+    } catch (error) {
+      log(`math render failed: ${error instanceof Error ? error.message : String(error)}`)
+    }
+    let loaded = 0
+    for (const part of rendered) {
+      try {
+        images.set(part.key, part.png)
+        loaded += 1
+      } catch (error) {
+        log(`math decode failed ${part.key}: ${error instanceof Error ? error.message : String(error)}`)
+      }
+    }
+    for (const item of missing) {
+      if (!images.has(item.key)) requestedMath.delete(item.key)
+    }
+    if (loaded > 0) {
+      log(`math rendered ${loaded}/${missing.length}`)
+      answerWindow?.repaint()
+    }
+  })()
+}
+
 
 let socket = null
 let socketReady = false
@@ -409,10 +454,13 @@ function dispatchHostMessage(message) {
       break
     }
 
-    case 'done':
+    case 'done': {
       panel.status = ''
+      const turn = currentAnswerTurn()
+      if (turn !== undefined) requestTurnMath(turn)
       answerWindow?.repaint()
       break
+    }
     case 'error':
       panel.error = true
       panel.status = message.message ?? '出错了'

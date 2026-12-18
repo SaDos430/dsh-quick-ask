@@ -174,9 +174,24 @@ UIA 的选区矩形在部分应用里缺失（记事本就只给 `text` + `pid`�
 | 绘制 | `koffi.alloc` 原生内存 + `koffi.encode` 写 BGRA，再用 `SetDIBitsToDevice` 画到面板 DC | `BitBlt` 源是 32bpp 分层 DIB（alpha=0）会画黑；`koffi.view` 在本机 Electron 下会崩 |
 | 图片来源 | 本地绝对路径 / `file://` / `data:` URI / `http(s)://`（10s 超时、16MB 上限） | 回答里的图片地址常见这几种 |
 | 布局 | `layoutImage()` 先按可用宽度等比缩放，高度超 360 时再缩；未加载时占位（圆角底 + alt / 「图片加载中…」） | 流式回答先到文本、后到图片，不能等图才排版 |
-| 缓存 | `decoded` 上限 24 张、`prepared` 上限 32 份（按 `key|尺寸|底色|圆角` 缓存） | 每帧重绘不必重新解码与合成 |
+| 缓存 | `decoded` 上限 64 张、`prepared` 上限 96 份（按 `key|尺寸|底色|圆角` 缓存）；淘汰时先用 `pickVictim()` 丢非 `math:` 图片，公式图留到最后 | 每帧重绘不必重新解码与合成；一条回答的行内公式常超过几十个，不能刚渲染就被截图挤掉 |
 | 截图预览 | 截图 `onDone` 时把 PNG 存进 `images`，提问回合带 `images:[{key,alt}]`；新会话 `answer-start` 会清空 `turns`，所以 `pendingTurn` 先记下、`answer-start` 时补回 | 截图提问在 `answer-start` 之前就塞了「我的截图」回合 |
 | 加载 | `loadImageBytes()` 异步拉取，成功后 `images.set()` 并 `repaint()` | 网络/磁盘都是异步的 |
+
+### 9. 公式：headless Edge + 内置 KaTeX 渲染成图片
+
+公式要有脚标、分数线、矩阵、根式，用 GDI 手绘追不上真正的排版器。DSH 前端本身
+就带 KaTeX，所以直接把同一份 KaTeX 抽到 `companion/vendor/katex/`，用本机
+Edge/Chrome 的 headless 模式渲染，再把截图当成普通图片交给 `image.mjs` 绘制。
+
+| 决定 | 实现 | 为什么这么选 |
+|---|---|---|
+| 渲染器 | `mathtex.mjs` 生成临时 HTML，加载 `vendor/katex/katex.min.js + .css`，CDP 驱动 headless Edge，按公式逐个 `Page.captureScreenshot` | 离线、零依赖、和 DSH 的公式外观一致 |
+| 透明底 | 页面先 `Emulation.setDefaultBackgroundColorOverride` 设 `a:0`，截图再传 `omitBackground:true` | 只做其中一个会得到全白/全透明空白图 |
+| 并发与缓存 | 一批最多 8 个公式、串行渲染；键为 `math:显示模式:sha1(公式)`，同一公式只渲染一次 | 避免同时开多个 headless 进程；流式回答里重复公式很多 |
+| 排版 | `markdown.mjs` 把公式解析成 `math` run / `math` 块；`paint.mjs` 把它当不可分割的图片原子量尺寸、换行、居中，按 UI 缩放比例缩放 | 行内公式跟文字同一行，块级公式独占一行居中 |
+| 失败回退 | 找不到 Edge/Chrome、页面超时、渲染失败时不报错，继续用 `latexToText()` 的 Unicode 近似文本 | 公式不能把整个面板弄崩 |
+| 缓存优先级 | `image.mjs` 淘汰时优先丢非 `math:` 图片 | 一条长回答的行内公式可能有几十个 |
 
 ## 已知限制
 
@@ -184,7 +199,7 @@ UIA 的选区矩形在部分应用里缺失（记事本就只给 `text` + `pid`�
 - **UIA 读不全**：Chromium 一类应用有时只返回部分选区。
 - **管理员权限的应用读不到**：非提权进程对提权窗口没有 UIA 访问权。
 - **剪贴板兜底会短暂占用剪贴板**：只在 UIA 失败时触发。
-- **公式不排版**：只做行级 Markdown，`$...$` 会显示成源码（MathJax/KaTeX 留作后续）。
+- **公式需要本机有 Edge/Chrome**：找不到浏览器时回退 Unicode 近似文本；公式是图片，不能选中，复制按钮拷的是原始 Markdown。
 - **只支持 Windows**：整套实现是 Win32。
 
 ## 文件
@@ -201,8 +216,11 @@ UIA 的选区矩形在部分应用里缺失（记事本就只给 `text` + `pid`�
 | `companion/selection.mjs` | UIA / 剪贴板取词 |
 | `companion/screenshot.mjs` | 屏幕抓取 + 框选遮罩窗 |
 | `companion/image.mjs` | PNG 解码、缩放与绘制准备（图片显示） |
+| `companion/mathtex.mjs` | 公式排版（headless Edge + KaTeX → 透明 PNG） |
+| `companion/vendor/katex/` | 内置 KaTeX 资产（从 DSH 前端抽出） |
 | `companion/png.mjs` | 最小 PNG 编码器（zlib deflate） |
 | `companion/devhost.mjs` | 独立测试台（假宿主） |
 | `tools/screenshot.ps1` | 截屏工具（人工核对界面） |
 | `tools/shot-selftest.mjs` | 截图流水线自测（抓屏→框选→裁剪→PNG，全自动） |
 | `tools/image-selftest.mjs` | PNG 解码器 + 图片 Markdown 解析自测 |
+| `tools/math-selftest.mjs` | 公式解析 + headless Edge 渲染自测 |

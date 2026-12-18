@@ -141,6 +141,10 @@ plugin_manager(action="set_plugin", target="include:dsh-quick-ask", enabled=true
   ```powershell
   cmd /c "set ELECTRON_RUN_AS_NODE=1 && ""D:\DSH\DeepSeek Harness.exe"" tools\image-selftest.mjs"
   ```
+- 公式管线自测（Markdown 解析 + headless Edge/KaTeX 渲染，需要本机 Edge/Chrome）：
+  ```powershell
+  cmd /c "set ELECTRON_RUN_AS_NODE=1 && set DSH_APP_DIR=D:\DSH && ""D:\DSH\DeepSeek Harness.exe"" tools\math-selftest.mjs"
+  ```
 
 ## 改文件时的坑
 
@@ -175,6 +179,13 @@ plugin_manager(action="set_plugin", target="include:dsh-quick-ask", enabled=true
 - **画图片用 `SetDIBitsToDevice`，别用 `BitBlt`。** 源是 32bpp 分层 DIB、
   alpha=0，`BitBlt` 会画成一片黑；位图头 `biHeight` 写负值（top-down）。
   像素合成（缩放、圆角、底色混合）在 JS 侧做完再整块搬过去。
+- **公式是图片，不是文本。** `companion/mathtex.mjs` 用 headless Edge 跑
+  `companion/vendor/katex/` 渲染透明 PNG；`markdown.mjs` 把公式当成不可分割的
+  `math` run，paint 负责量尺寸/换行/绘制。找不到 Edge/Chrome 时回退
+  `latexToText()` 的 Unicode 近似，不要让它报错炸掉整个面板。
+- **截透明 PNG 要两件事同时做**：页面 `Emulation.setDefaultBackgroundColorOverride`
+  设 `a:0`，截图 `Page.captureScreenshot` 传 `omitBackground: true`。少一个会得到
+  全白或全透明空白图。
 - `.ps1` 文件纯 ASCII（见硬约束 3）。
 
 ## 当前分支

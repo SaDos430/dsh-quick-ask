@@ -24,8 +24,25 @@ export function run(text, style = {}) {
 }
 
 /**
+ * 一个公式片段：`tex` 是原始 LaTeX。绘制层有对应图片时用图片，
+ * 图片还没渲染好时用 latexToText 的回退文本。
+ */
+export function mathRun(tex, display = false, style = {}) {
+  return {
+    text: '',
+    bold: style.bold === true,
+    italic: style.italic === true,
+    code: false,
+    strike: style.strike === true,
+    link: style.link === true,
+    math: { tex: String(tex ?? '').trim(), display: display === true },
+  }
+}
+
+/**
  * @typedef {{ kind: string, runs: Array<ReturnType<typeof run>>, indent: number,
- *   level: number, marker: string, mono: boolean, cells?: string[] }} Line
+ *   level: number, marker: string, mono: boolean, cells?: string[],
+ *   math?: {tex:string, display:boolean}, cellRuns?: any[][] }} Line
  */
 
 /* ------------------------------------------------------------------ */
@@ -474,55 +491,126 @@ function splitTableCells(trimmed) {
 /* ------------------------------------------------------------------ */
 
 /**
- * 把一行文本拆成内联片段：粗体、斜体、删除线、行内代码、链接。
- * @returns {Array<ReturnType<typeof run>>}
+ * 扫描一行里的数学定界符，返回 text / math 混合段。
+ * 不在代码块里调用（代码片段由 parseInline 先切走）。
+ * @returns {Array<{type:'text', text:string} | {type:'math', tex:string, display:boolean}>}
+ */
+function splitInlineMath(source) {
+  const parts = []
+  let plain = ''
+  let i = 0
+  const flushPlain = () => {
+    if (plain !== '') {
+      parts.push({ type: 'text', text: plain })
+      plain = ''
+    }
+  }
+  while (i < source.length) {
+    const ch = source[i]
+    const next = source[i + 1]
+    if (ch === '\\' && (next === '(' || next === '[')) {
+      const close = next === '(' ? '\\)' : '\\]'
+      const end = source.indexOf(close, i + 2)
+      if (end >= 0) {
+        flushPlain()
+        parts.push({ type: 'math', tex: source.slice(i + 2, end), display: next === '[' })
+        i = end + 2
+        continue
+      }
+    }
+    if (ch === '\\' && next !== undefined) {
+      // 保留转义序列原样（`\$` 是字面美元符，不能当公式开头）。
+      plain += ch + next
+      i += 2
+      continue
+    }
+    if (ch === '$') {
+      if (next === '$') {
+        const end = source.indexOf('$$', i + 2)
+        if (end >= 0) {
+          flushPlain()
+          parts.push({ type: 'math', tex: source.slice(i + 2, end), display: true })
+          i = end + 2
+          continue
+        }
+      } else {
+        const end = source.indexOf('$', i + 1)
+        if (end >= 0) {
+          flushPlain()
+          parts.push({ type: 'math', tex: source.slice(i + 1, end), display: false })
+          i = end + 1
+          continue
+        }
+      }
+    }
+    plain += ch
+    i += 1
+  }
+  flushPlain()
+  return parts
+}
+
+/** 解析一段非公式文本里的链接、粗体、斜体、删除线。 */
+function parsePlainInline(text, runs) {
+  // 链接 [text](url) → 只显示 text，按链接样式；
+  // 图片 ![alt](src) 在行内只显示 alt（整行独立的图片由 renderMarkdown 单独成块）。
+  const pieces = text.split(/(!?\[[^\]]*\]\([^)]*\))/g)
+  for (const piece of pieces) {
+    if (piece === '') continue
+    const link = /^(!?)\[([^\]]*)\]\(([^)]*)\)$/.exec(piece)
+    if (link !== null) {
+      const label = unescapeMarkdown(link[2])
+      runs.push(run(link[1] === '!' ? (label === '' ? '图片' : label) : label, { link: true }))
+      continue
+    }
+    const plain = unescapeMarkdown(piece)
+    // 粗体 / 斜体 / 删除线
+    const pattern = /(\*\*[^*]+\*\*|__[^_]+__|\*[^*\n]+\*|_[^_\n]+_|~~[^~]+~~)/g
+    let last = 0
+    let match
+    while ((match = pattern.exec(plain)) !== null) {
+      if (match.index > last) runs.push(run(plain.slice(last, match.index)))
+      const token = match[0]
+      if (token.startsWith('**') || token.startsWith('__')) {
+        runs.push(run(token.slice(2, -2), { bold: true }))
+      } else if (token.startsWith('~~')) {
+        runs.push(run(token.slice(2, -2), { strike: true }))
+      } else {
+        runs.push(run(token.slice(1, -1), { italic: true }))
+      }
+      last = match.index + token.length
+    }
+    if (last < plain.length) runs.push(run(plain.slice(last)))
+  }
+}
+
+/**
+ * 把一行文本拆成内联片段：粗体、斜体、删除线、行内代码、链接、公式。
+ * @returns {Array<ReturnType<typeof run> | ReturnType<typeof mathRun>>}
  */
 export function parseInline(input) {
-  const text = stripMath(input)
-  /** @type {Array<ReturnType<typeof run>>} */
+  /** @type {Array<any>} */
   const runs = []
-  if (text === '') return runs
+  if (typeof input !== 'string' || input === '') return runs
 
-  // 行内代码优先切分，避免代码里的 ** 被当成粗体
-  const parts = text.split(/(`[^`]*`)/g)
+  // 行内代码优先切分，避免代码里的 ** 或 $ 被当成粗体/公式
+  const parts = input.split(/(`[^`]*`)/g)
   for (const part of parts) {
     if (part === '') continue
     if (part.startsWith('`') && part.endsWith('`') && part.length >= 2) {
       runs.push(run(part.slice(1, -1), { code: true }))
       continue
     }
-    // 链接 [text](url) → 只显示 text，按链接样式；
-    // 图片 ![alt](src) 在行内只显示 alt（整行独立的图片由 renderMarkdown 单独成块）。
-    const pieces = part.split(/(!?\[[^\]]*\]\([^)]*\))/g)
-    for (const piece of pieces) {
-      if (piece === '') continue
-      const link = /^(!?)\[([^\]]*)\]\(([^)]*)\)$/.exec(piece)
-      if (link !== null) {
-        const label = unescapeMarkdown(link[2])
-        runs.push(run(link[1] === '!' ? (label === '' ? '图片' : label) : label, { link: true }))
-        continue
+    for (const segment of splitInlineMath(part)) {
+      if (segment.type === 'math') {
+        const tex = segment.tex.trim()
+        if (tex !== '') runs.push(mathRun(tex, segment.display))
+      } else {
+        parsePlainInline(segment.text, runs)
       }
-      const plain = unescapeMarkdown(piece)
-      // 粗体 / 斜体 / 删除线
-      const pattern = /(\*\*[^*]+\*\*|__[^_]+__|\*[^*\n]+\*|_[^_\n]+_|~~[^~]+~~)/g
-      let last = 0
-      let match
-      while ((match = pattern.exec(plain)) !== null) {
-        if (match.index > last) runs.push(run(plain.slice(last, match.index)))
-        const token = match[0]
-        if (token.startsWith('**') || token.startsWith('__')) {
-          runs.push(run(token.slice(2, -2), { bold: true }))
-        } else if (token.startsWith('~~')) {
-          runs.push(run(token.slice(2, -2), { strike: true }))
-        } else {
-          runs.push(run(token.slice(1, -1), { italic: true }))
-        }
-        last = match.index + token.length
-      }
-      if (last < plain.length) runs.push(run(plain.slice(last)))
     }
   }
-  return runs.filter((item) => item.text !== '')
+  return runs.filter((item) => item.text !== '' || item.math !== undefined)
 }
 
 /* ------------------------------------------------------------------ */
@@ -566,17 +654,21 @@ export function renderMarkdown(text) {
   /** 当前块级公式的结束行（`$$` 或 `\]`）。 */
   let mathClose = '$$'
 
-  /** 收尾一个 `$$ ... $$` 块：转成可读文本，每行一个普通文本块。 */
+  /** 收尾一个 `$$ ... $$` 块：保留 LaTeX 原文，交给绘制层用 KaTeX 渲染。 */
   const flushMath = () => {
     if (mathBlock === null) return
-    const body = mathBlock.join('\n')
+    const body = mathBlock.join('\n').trim()
     mathBlock = null
-    const converted = latexToText(body)
-    for (const part of converted.split('\n')) {
-      const text = part.trim()
-      if (text === '') continue
-      lines.push({ kind: 'text', runs: [run(text)], indent: 0, level: 0, marker: '', mono: false })
-    }
+    if (body === '') return
+    lines.push({
+      kind: 'math',
+      runs: [],
+      indent: 0,
+      level: 0,
+      marker: '',
+      mono: false,
+      math: { tex: body, display: true },
+    })
   }
 
   /**
@@ -591,14 +683,16 @@ export function renderMarkdown(text) {
     const hasSeparator = tableHasSeparator
     tableHasSeparator = false
     const push = (cells, isHeader) => {
+      const cellRuns = cells.map((cell) => parseInline(cell))
       lines.push({
         kind: 'table-row',
-        runs: cells.map((cell) => run(cell)),
+        runs: cellRuns.flat(),
         indent: 0,
         level: 0,
         marker: '',
         mono: true,
         cells,
+        cellRuns,
         header: isHeader === true,
       })
     }
@@ -615,6 +709,25 @@ export function renderMarkdown(text) {
     if (mathBlock !== null) {
       if (trimmedText === mathClose) flushMath()
       else mathBlock.push(line)
+      continue
+    }
+
+    // 单独占一行的 `$$...$$` / `\[...\]`：整行就是一个块级公式。
+    const singleMath = /^\s*\$\$(.+?)\$\$\s*$/.exec(line) ?? /^\s*\\\[(.+?)\\\]\s*$/.exec(line)
+    if (singleMath !== null) {
+      flushTable()
+      const body = singleMath[1].trim()
+      if (body !== '') {
+        lines.push({
+          kind: 'math',
+          runs: [],
+          indent: 0,
+          level: 0,
+          marker: '',
+          mono: false,
+          math: { tex: body, display: true },
+        })
+      }
       continue
     }
 
@@ -658,9 +771,9 @@ export function renderMarkdown(text) {
         tableHasSeparator = true
         continue
       }
-      const cleaned = cells.map((cell) =>
-        unescapeMarkdown(stripMath(cell)).replace(/\*\*([^*]+)\*\*/g, '$1').replace(/`([^`]+)`/g, '$1'),
-      )
+      // 单元格保留原文（含 `$...$` 公式），交给 parseInline 拆 run；
+      // 公式图片会在绘制层渲染，未就绪时也用 latexToText 回退，不再在解析阶段丢掉结构。
+      const cleaned = cells.map((cell) => cell.trim())
       if (pendingFirst === null && pendingTable.length === 0) {
         pendingFirst = cleaned
         continue

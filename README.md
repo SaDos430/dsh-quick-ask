@@ -33,7 +33,7 @@
 | 输入框 | 三行高、自动折行（中英混排按字符断点）；点选、拖动选区、方向键/Home/End/Delete、Shift 扩选、Ctrl+A、Ctrl+V；光标可停在任意位置，行内编辑不会跳回末尾 |
 | 输入反馈 | 悬停变 I 型光标；点击后蓝框高亮 + 2px I 型光标停在插入点，失去焦点自动熄灭 |
 | 对话区分 | 首问回答 / 我的追问 / 追问的回答各是一个独立对话框；DSH 对话历史里也按「提问 / 追问 N」分段 |
-| Markdown | 标题 / 列表 / 任务列表 / 引用 / 代码块 / 表格 / 行内样式；LaTeX 只做 Unicode 近似替换 |
+| Markdown | 标题 / 列表 / 任务列表 / 引用 / 代码块 / 表格 / 行内样式；`$...$`、`$$...$$`、`\(...\)`、`\[...\]` 公式用本机 Edge 跑内置 KaTeX 渲染成透明图片（找不到 Edge/Chrome 时回退 Unicode 近似） |
 | 截图 | 工具条上点「截图」→ 胶囊收起、屏幕压暗 → **按住左键框选区域** → 松手截取 → 整块图片直接作为问题的一部分发给 Agent（不用自己上传） |
 | 图片显示 | 面板里能画图：截图提问的「我的截图」卡片顶部显示截图缩略图；回答里的 Markdown 图片 `![alt](本地路径 / http(s) / data: URI)` 也会下载/读取后画进卡片（PNG 解码器自己写，`companion/image.mjs`） |
 | 表格 | 识别表头行（第一行 + `---` 分隔行），表头加粗并铺底色，列按内容对齐并逐列折行，行下画分隔线 |
@@ -164,6 +164,25 @@ DSH 侧的对话历史也做了分段：宿主给追问的 user 消息加 `## �
 
 代码块用等宽字体渲染，并保留围栏上的语言标记（```sql）；引用块左侧画一条竖线。
 
+### 公式是怎么排的
+
+公式不靠 GDI 手绘，而是**用本机 Edge 跑内置 KaTeX 截图**：
+
+- `companion/mathtex.mjs` 把一组公式拼成临时 HTML 页面，加载仓库里
+  `companion/vendor/katex/`（从 DSH 前端抽出的那份 KaTeX，离线可用），
+  再用 headless Edge/Chrome 的 CDP 接口把每个公式单独截成透明 PNG。
+  一批最多 8 个公式，串行渲染；同一公式按「显示模式 + 公式内容」哈希缓存。
+- 排版时公式就是一个图片原子：行内公式和文字混排在同一行，块级公式居中独占一行。
+  缩放比例按 `MATH_FONT_SIZE * MATH_DPR` 换算回界面坐标，放大面板时公式跟着放大。
+- 渲染失败（没装 Edge/Chrome、页面超时）不会报错崩掉，会自动回退成
+  `latexToText()` 的 Unicode 近似文本。
+- 图片缓存里公式图片优先保留，截图等大图先被淘汰。
+
+> **踩过的坑**：headless 截透明 PNG 必须**同时**在页面上
+> `Emulation.setDefaultBackgroundColorOverride` 设 alpha=0，**并且**
+> `Page.captureScreenshot` 传 `omitBackground: true`；只设其中一个会得到全白
+> 或全透明空白图。
+
 ### 最小化与任务栏
 
 面板头部右上角有「—」（最小化）和「×」（关闭）两个按钮：
@@ -193,7 +212,7 @@ DSH 侧的对话历史也做了分段：宿主给追问的 user 消息加 `## �
 
 ### 明确推迟
 
-Notion 一键入库、真正的公式排版（MathJax 级）、macOS。
+Notion 一键入库、macOS。
 
 ## 安装
 
@@ -231,6 +250,8 @@ companion/gdiplus.mjs    GDI+ 抗锯齿圆角
 companion/screenshot.mjs 屏幕抓取 + 框选遮罩窗
 companion/png.mjs       最小 PNG 编码器（zlib deflate）
 companion/image.mjs      PNG 解码、缩放与绘制准备（图片显示）
+companion/mathtex.mjs    公式排版（headless Edge + KaTeX → 透明 PNG）
+companion/vendor/katex/  内置 KaTeX（从 DSH 前端抽出，离线渲染公式）
 companion/devhost.mjs    独立测试台（假宿主）
 locale/             meta.title / meta.description
 docs/DESIGN.md      详细设计（关键决策与踩过的坑）
@@ -256,6 +277,9 @@ cmd /c "set ELECTRON_RUN_AS_NODE=1 && set DSH_QA_HOST_ENTRY=D:\DSH\resources\app
 
 # PNG 解码器 + 图片 Markdown 解析自测（纯逻辑，不起界面）
 cmd /c "set ELECTRON_RUN_AS_NODE=1 && ""D:\DSH\DeepSeek Harness.exe"" tools\image-selftest.mjs"
+
+# 公式管线自测（Markdown 解析 + headless Edge/KaTeX 渲染，需要本机 Edge）
+cmd /c "set ELECTRON_RUN_AS_NODE=1 && set DSH_APP_DIR=D:\DSH && ""D:\DSH\DeepSeek Harness.exe"" tools\math-selftest.mjs"
 ```
 
 > 工具需要知道 DSH 装在哪。默认从 `DSH_NODE_EXECUTABLE` 的上级目录推断
@@ -290,8 +314,8 @@ cmd /c "set ELECTRON_RUN_AS_NODE=1 && ""D:\DSH\DeepSeek Harness.exe"" tools\imag
 - **UIA 读不全**：Chromium 一类应用有时只返回部分选区。
 - **管理员权限的应用读不到**：非提权进程对提权窗口没有 UIA 访问权。
 - **剪贴板兜底会短暂占用剪贴板**：只在 UIA 失败时触发。
-- **公式不做真正的排版**：`$...$` / `$$...$$` 以及常见的矩阵环境
-  （`pmatrix`、`vmatrix` 等）会换成可读的 Unicode 近似文本，不是公式排版。
+- **公式由本机 Edge/Chrome 渲染**：找不到浏览器或渲染超时，会回退成可读的
+  Unicode 近似文本；公式本身是图片，不能选中，复制按钮拷的是原始 Markdown 文本。
 - **截图要模型支持看图**：宿主侧会检查当前模型的 `inputModalities`，
   不支持就明确报错，不会把图片悄悄丢掉。
 - **屏幕息屏 / 桌面未合成时抓屏是全黑**：抓屏走 `BitBlt`，

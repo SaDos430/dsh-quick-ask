@@ -3,7 +3,7 @@
 在任意 Windows 应用里选中文字 → 浮出一条极简工具条 → 点「发给 Agent」→
 小窗口里流式显示 DSH 的回答，可以继续追问。
 
-当前版本：**0.6.0**
+当前版本：**0.7.0**
 
 ## 状态
 
@@ -296,7 +296,7 @@ cmd /c "set ELECTRON_RUN_AS_NODE=1 && set DSH_APP_DIR=D:\DSH && ""D:\DSH\DeepSee
 - 宿主侧：`%TEMP%\dsh-quick-ask-host.log`
 - 伴生进程：`%TEMP%\dsh-quick-ask-companion.log`
 
-两边的每行都带 `[dsh-quick-ask@0.6.0]` 这样的版本标记，便于确认跑的是哪一版。
+两边的每行都带 `[dsh-quick-ask@0.7.0]` 这样的版本标记，便于确认跑的是哪一版。
 
 ## DSH 侧实现要点（已核实，DSH 0.2.2-rc.5）
 

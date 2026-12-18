@@ -190,7 +190,7 @@ plugin_manager(action="set_plugin", target="include:dsh-quick-ask", enabled=true
 
 ## 当前分支
 
-- `master` —— 已发布的功能（最新 tag `v0.7.0`）。
+- `master` —— 已发布的功能（最新 tag `v0.7.1`）。
 - 功能开发走临时分支，做完 `--no-ff` 合并回 master，再按规约定版本号、打 tag。
 
 ## 本 profile 的两个坑

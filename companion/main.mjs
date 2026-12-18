@@ -1379,6 +1379,11 @@ function beginNewQuery(header) {
   panel.inputFocused = false
   panel.turns = []
   panel.pendingTurn = undefined
+  // 新一轮查询：上一轮的截图、公式图和链接图都不再显示，直接清掉省内存。
+  // 这只是伴生进程里的图片缓存，和 DSH 的会话（包括「保留」的会话）无关。
+  images.clear()
+  requestedImages.clear()
+  requestedMath.clear()
   panel.status = '正在思考…'
   panel.error = false
   panel.scroll = 0

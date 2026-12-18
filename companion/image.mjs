@@ -446,11 +446,16 @@ export function createImageStore(api) {
       }
     },
 
-    /** 丢弃全部缓存（释放原生内存）。 */
-    dispose() {
+    /** 清空全部图片缓存（释放原生内存），仓库本身仍可继续使用。 */
+    clear() {
       for (const entry of prepared.values()) freePrepared(entry)
       prepared.clear()
       decoded.clear()
+    },
+
+    /** 丢弃全部缓存（释放原生内存）。 */
+    dispose() {
+      this.clear()
     },
   }
 }

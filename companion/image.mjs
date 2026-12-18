@@ -321,14 +321,19 @@ export function createImageStore(api) {
   }
 
   /**
-   * 选一个要被淘汰的键：优先淘汰非公式图片，公式图片留到最后。
-   * 一条数学回答里经常有几十个行内公式，不能刚渲染完就被截图挤掉。
+   * 选一个要被淘汰的键：先淘汰最老的公式图片，再淘汰其它图片。
+   * 截图和 Markdown 图片不能回炉重造；公式图片则可以按需重渲染。
+   * 正在插入的新键永远不淘汰（否则仓库满时新截图会当场被挤掉）。
    */
-  const pickVictim = (map) => {
+  const pickVictim = (map, keepKey) => {
     for (const key of map.keys()) {
-      if (!String(key).startsWith('math:')) return key
+      if (key === keepKey) continue
+      if (String(key).startsWith('math:')) return key
     }
-    return map.keys().next().value
+    for (const key of map.keys()) {
+      if (key !== keepKey) return key
+    }
+    return undefined
   }
 
   /**
@@ -365,7 +370,8 @@ export function createImageStore(api) {
     const entry = { width, height, bits, bmi }
     prepared.set(cacheKey, entry)
     while (prepared.size > MAX_PREPARED) {
-      const oldestKey = pickVictim(prepared)
+      const oldestKey = pickVictim(prepared, cacheKey)
+      if (oldestKey === undefined) break
       const oldest = prepared.get(oldestKey)
       prepared.delete(oldestKey)
       if (oldest !== undefined) freePrepared(oldest)
@@ -384,7 +390,9 @@ export function createImageStore(api) {
       decoded.delete(key)
       decoded.set(key, image)
       while (decoded.size > MAX_DECODED) {
-        decoded.delete(pickVictim(decoded))
+        const victim = pickVictim(decoded, key)
+        if (victim === undefined) break
+        decoded.delete(victim)
       }
       return image
     },

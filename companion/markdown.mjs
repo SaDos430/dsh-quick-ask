@@ -67,62 +67,326 @@ function latexEnvironmentToText(name, body) {
   return text
 }
 
-const LATEX_SYMBOLS = [
-  ['\\times', '×'], ['\\cdot', '·'], ['\\div', '÷'], ['\\pm', '±'], ['\\mp', '∓'],
-  ['\\le', '≤'], ['\\leq', '≤'], ['\\ge', '≥'], ['\\geq', '≥'], ['\\ne', '≠'], ['\\neq', '≠'],
-  ['\\approx', '≈'], ['\\equiv', '≡'], ['\\propto', '∝'], ['\\infty', '∞'],
-  ['\\rightarrow', '→'], ['\\to', '→'], ['\\leftarrow', '←'], ['\\Rightarrow', '⇒'],
-  ['\\partial', '∂'], ['\\nabla', '∇'], ['\\sum', 'Σ'], ['\\prod', 'Π'], ['\\int', '∫'],
-  ['\\alpha', 'α'], ['\\beta', 'β'], ['\\gamma', 'γ'], ['\\delta', 'δ'], ['\\Delta', 'Δ'],
-  ['\\epsilon', 'ε'], ['\\varepsilon', 'ε'], ['\\zeta', 'ζ'], ['\\eta', 'η'],
-  ['\\theta', 'θ'], ['\\Theta', 'Θ'], ['\\kappa', 'κ'], ['\\lambda', 'λ'], ['\\Lambda', 'Λ'],
-  ['\\mu', 'μ'], ['\\nu', 'ν'], ['\\xi', 'ξ'], ['\\pi', 'π'], ['\\Pi', 'Π'],
-  ['\\rho', 'ρ'], ['\\sigma', 'σ'], ['\\Sigma', 'Σ'], ['\\tau', 'τ'], ['\\phi', 'φ'],
-  ['\\varphi', 'φ'], ['\\Phi', 'Φ'], ['\\chi', 'χ'], ['\\psi', 'ψ'], ['\\Psi', 'Ψ'],
-  ['\\omega', 'ω'], ['\\Omega', 'Ω'], ['\\hbar', 'ℏ'], ['\\ell', 'ℓ'],
-  ['\\quad', '  '], ['\\qquad', '    '], ['\\,', ' '], ['\\;', ' '], ['\\!', ''],
-]
+const LATEX_SYMBOLS = {
+  times: '×', cdot: '·', div: '÷', pm: '±', mp: '∓',
+  le: '≤', leq: '≤', ge: '≥', geq: '≥', ne: '≠', neq: '≠',
+  approx: '≈', equiv: '≡', propto: '∝', infty: '∞',
+  rightarrow: '→', to: '→', leftarrow: '←', Rightarrow: '⇒',
+  leftrightarrow: '↔', Leftrightarrow: '⇔',
+  partial: '∂', nabla: '∇', sum: 'Σ', prod: 'Π', int: '∫', oint: '∮',
+  alpha: 'α', beta: 'β', gamma: 'γ', delta: 'δ', Delta: 'Δ',
+  epsilon: 'ε', varepsilon: 'ε', zeta: 'ζ', eta: 'η',
+  theta: 'θ', Theta: 'Θ', kappa: 'κ', lambda: 'λ', Lambda: 'Λ',
+  mu: 'μ', nu: 'ν', xi: 'ξ', pi: 'π', Pi: 'Π',
+  rho: 'ρ', sigma: 'σ', Sigma: 'Σ', tau: 'τ', phi: 'φ',
+  varphi: 'φ', Phi: 'Φ', chi: 'χ', psi: 'ψ', Psi: 'Ψ',
+  omega: 'ω', Omega: 'Ω', hbar: 'ℏ', ell: 'ℓ',
+  quad: '  ', qquad: '    ',
+  lvert: '|', rvert: '|', vert: '|', lVert: '‖', rVert: '‖', Vert: '‖',
+  langle: '⟨', rangle: '⟩', lfloor: '⌊', rfloor: '⌋', lceil: '⌈', rceil: '⌉',
+  in: '∈', notin: '∉', subset: '⊂', subseteq: '⊆', supset: '⊃', supseteq: '⊇',
+  cup: '∪', cap: '∩', emptyset: '∅', varnothing: '∅',
+  forall: '∀', exists: '∃', neg: '¬', land: '∧', lor: '∨',
+  angle: '∠', perp: '⊥', parallel: '∥', triangle: '△', circ: '∘',
+  degree: '°', prime: '′', ldots: '…', cdots: '⋯', dots: '…', vdots: '⋮', ddots: '⋱',
+  colon: ':',
+  sin: 'sin', cos: 'cos', tan: 'tan', cot: 'cot', sec: 'sec', csc: 'csc',
+  log: 'log', ln: 'ln', lg: 'lg', exp: 'exp', lim: 'lim', det: 'det', gcd: 'gcd',
+  max: 'max', min: 'min', arg: 'arg', deg: 'deg', mod: 'mod', bmod: 'mod',
+  left: '', right: '', big: '', Big: '', bigg: '', Bigg: '',
+  bigl: '', bigr: '', Bigl: '', Bigr: '', biggl: '', biggr: '',
+  displaystyle: '', textstyle: '', scriptstyle: '', scriptscriptstyle: '',
+  limits: '', nolimits: '',
+}
+
+const LATEX_STYLE_WRAPPERS = new Set([
+  'text', 'textrm', 'textbf', 'textit', 'textsf', 'texttt', 'textnormal',
+  'mathrm', 'mathbf', 'mathit', 'mathcal', 'mathbb', 'mathsf', 'mathtt',
+  'boldsymbol', 'bm', 'operatorname', 'mbox', 'hbox', 'emph', 'rm', 'bf', 'it',
+])
+
+const LATEX_DECORATORS = new Set([
+  'vec', 'overrightarrow', 'overleftarrow', 'hat', 'widehat', 'bar', 'overline',
+  'underline', 'tilde', 'widetilde', 'dot', 'ddot', 'check', 'breve',
+])
+
+const SUBSCRIPT_MAP = {
+  0: '₀', 1: '₁', 2: '₂', 3: '₃', 4: '₄', 5: '₅', 6: '₆', 7: '₇', 8: '₈', 9: '₉',
+  '+': '₊', '-': '₋', '=': '₌', '(': '₍', ')': '₎',
+  a: 'ₐ', e: 'ₑ', h: 'ₕ', i: 'ᵢ', j: 'ⱼ', k: 'ₖ', l: 'ₗ', m: 'ₘ', n: 'ₙ',
+  o: 'ₒ', p: 'ₚ', r: 'ᵣ', s: 'ₛ', t: 'ₜ', u: 'ᵤ', v: 'ᵥ', x: 'ₓ',
+  '′': '′', '″': '″',
+}
+
+const SUPERSCRIPT_MAP = {
+  0: '⁰', 1: '¹', 2: '²', 3: '³', 4: '⁴', 5: '⁵', 6: '⁶', 7: '⁷', 8: '⁸', 9: '⁹',
+  '+': '⁺', '-': '⁻', '=': '⁼', '(': '⁽', ')': '⁾',
+  a: 'ᵃ', b: 'ᵇ', c: 'ᶜ', d: 'ᵈ', e: 'ᵉ', f: 'ᶠ', g: 'ᵍ', h: 'ʰ', i: 'ⁱ',
+  j: 'ʲ', k: 'ᵏ', l: 'ˡ', m: 'ᵐ', n: 'ⁿ', o: 'ᵒ', p: 'ᵖ', r: 'ʳ', s: 'ˢ',
+  t: 'ᵗ', u: 'ᵘ', v: 'ᵛ', w: 'ʷ', x: 'ˣ', y: 'ʸ', z: 'ᶻ',
+  '′': '′', '″': '″',
+}
+
+const LATEX_DIACRITICS = {
+  hat: '\u0302', widehat: '\u0302', bar: '\u0304', overline: '\u0304',
+  tilde: '\u0303', widetilde: '\u0303', dot: '\u0307', ddot: '\u0308',
+  check: '\u030C', breve: '\u0306',
+}
+
+function skipLatexSpaces(source, index) {
+  let i = index
+  while (i < source.length && /\s/.test(source[i])) i += 1
+  return i
+}
+
+/** 从 `{` 开始读一个配对花括号组，返回组内原文与结束位置。 */
+function readLatexGroup(source, start) {
+  if (source[start] !== '{') return null
+  let depth = 0
+  for (let i = start; i < source.length; i += 1) {
+    const ch = source[i]
+    if (ch === '\\') {
+      i += 1
+      continue
+    }
+    if (ch === '{') depth += 1
+    else if (ch === '}') {
+      depth -= 1
+      if (depth === 0) return { content: source.slice(start + 1, i), end: i + 1 }
+    }
+  }
+  return null
+}
+
+/** 读一个参数：`{...}`、单个命令或单个字符。 */
+function readLatexArgument(source, index) {
+  const k = skipLatexSpaces(source, index)
+  if (k >= source.length) return null
+  if (source[k] === '{') {
+    const group = readLatexGroup(source, k)
+    if (group !== null) return { content: group.content, end: group.end }
+  }
+  if (source[k] === '\\') {
+    let j = k + 1
+    if (j < source.length && /[A-Za-z]/.test(source[j])) {
+      while (j < source.length && /[A-Za-z]/.test(source[j])) j += 1
+      return { content: source.slice(k, j), end: j }
+    }
+    return { content: source.slice(k, k + 2), end: k + 2 }
+  }
+  return { content: source[k], end: k + 1 }
+}
+
+function formatLatexScript(content, isSuperscript) {
+  const map = isSuperscript ? SUPERSCRIPT_MAP : SUBSCRIPT_MAP
+  let converted = ''
+  let allMapped = content.length > 0
+  for (const ch of content) {
+    const mapped = map[ch]
+    if (mapped === undefined) {
+      allMapped = false
+      break
+    }
+    converted += mapped
+  }
+  if (allMapped) return converted
+  return isSuperscript ? `⁽${content}⁾` : `₍${content}₎`
+}
 
 /** 把一段 LaTeX 命令换成 Unicode 近似；不是排版，只是让它可读。 */
 export function latexToText(input) {
-  let text = input
-  // \begin{pmatrix}...\end{pmatrix} 等环境 → 可读的一行（行间用 `;`）
-  text = text.replace(
-    /\\begin\{([A-Za-z*]+)\}(?:\[[^\]]*\])?(?:\{[^{}]*\})?([\s\S]*?)\\end\{\1\}/g,
-    (all, name, body) => {
-      const converted = latexEnvironmentToText(name, body)
-      return converted === null ? all : converted
-    },
-  )
-  // \frac{a}{b} → (a)/(b)，最多处理两层嵌套
-  for (let pass = 0; pass < 2; pass++) {
-    text = text.replace(/\\frac\s*\{([^{}]*)\}\s*\{([^{}]*)\}/g, '($1)/($2)')
+  if (typeof input !== 'string' || input === '') return ''
+  return convertLatex(input)
+}
+
+function convertLatex(source) {
+  let out = ''
+  let i = 0
+  while (i < source.length) {
+    const ch = source[i]
+
+    if (ch === '_' || ch === '^') {
+      const arg = readLatexArgument(source, i + 1)
+      if (arg === null) {
+        out += ch
+        i += 1
+        continue
+      }
+      let body = convertLatex(arg.content).trim()
+      if (ch === '^' && (body === '∘' || body === 'circ')) body = '°'
+      out += formatLatexScript(body, ch === '^')
+      i = arg.end
+      continue
+    }
+
+    if (ch !== '\\') {
+      out += ch
+      i += 1
+      continue
+    }
+
+    const next = source[i + 1]
+    if (next === undefined) {
+      out += '\\'
+      i += 1
+      continue
+    }
+    // `\\` 是 LaTeX 换行，这里只留一个空格
+    if (next === '\\') {
+      out += ' '
+      i += 2
+      continue
+    }
+    // 单个非字母命令：`\,` `\;` `\!` 之类的间距，或者 `\{` `\%` 这类转义
+    if (!/[A-Za-z]/.test(next)) {
+      if (next === ',' || next === ';' || next === ':' || next === ' ') {
+        out += ' '
+      } else if (next === '!' || next === undefined) {
+        // 负间距不加字符
+      } else if (next === '|') {
+        out += '‖'
+      } else {
+        out += next
+      }
+      i += 2
+      continue
+    }
+
+    let j = i + 1
+    while (j < source.length && /[A-Za-z]/.test(source[j])) j += 1
+    const name = source.slice(i + 1, j)
+    i = j
+
+    if (name === 'begin') {
+      const envArg = readLatexArgument(source, i)
+      if (envArg === null) {
+        out += name
+        continue
+      }
+      const env = envArg.content.trim()
+      let k = skipLatexSpaces(source, envArg.end)
+      if (source[k] === '[') {
+        const close = source.indexOf(']', k + 1)
+        if (close >= 0) k = close + 1
+      }
+      k = skipLatexSpaces(source, k)
+      if (source[k] === '{') {
+        const spec = readLatexGroup(source, k)
+        if (spec !== null) k = spec.end
+      }
+      const endToken = `\\end{${env}}`
+      const endIndex = source.indexOf(endToken, k)
+      if (endIndex < 0) {
+        out += name
+        i = envArg.end
+        continue
+      }
+      const body = source.slice(k, endIndex)
+      const converted = latexEnvironmentToText(env, body)
+      out += converted === null ? convertLatex(body) : converted
+      i = endIndex + endToken.length
+      continue
+    }
+
+    if (name === 'end') {
+      const arg = readLatexArgument(source, i)
+      if (arg !== null) i = arg.end
+      continue
+    }
+
+    if (name === 'frac' || name === 'dfrac' || name === 'tfrac' || name === 'cfrac') {
+      const numerator = readLatexArgument(source, i)
+      const denominator = numerator === null ? null : readLatexArgument(source, numerator.end)
+      if (numerator === null || denominator === null) {
+        out += name
+        continue
+      }
+      out += `(${convertLatex(numerator.content)})/(${convertLatex(denominator.content)})`
+      i = denominator.end
+      continue
+    }
+
+    if (name === 'sqrt') {
+      let k = skipLatexSpaces(source, i)
+      let indexText = ''
+      if (source[k] === '[') {
+        const close = source.indexOf(']', k + 1)
+        if (close >= 0) {
+          indexText = convertLatex(source.slice(k + 1, close))
+          k = close + 1
+        }
+      }
+      const arg = readLatexArgument(source, k)
+      if (arg === null) {
+        out += name
+        continue
+      }
+      const body = convertLatex(arg.content)
+      out += indexText === '' ? `√(${body})` : `${indexText}√(${body})`
+      i = arg.end
+      continue
+    }
+
+    if (name === 'left' || name === 'right') {
+      // 去掉 \left / \right，但保留后面的定界符（|、括号等）；
+      // 遇到不可见定界符 `.` 时一并吞掉。
+      i = skipLatexSpaces(source, i)
+      if (source[i] === '.') i += 1
+      continue
+    }
+
+    if (LATEX_STYLE_WRAPPERS.has(name)) {
+      const k = skipLatexSpaces(source, i)
+      if (source[k] === '{') {
+        const group = readLatexGroup(source, k)
+        if (group !== null) {
+          out += convertLatex(group.content)
+          i = group.end
+          continue
+        }
+      }
+      // 没有花括号：`\boldsymbol v` 这种，命令和它后面的空白都丢掉
+      i = k
+      continue
+    }
+
+    if (LATEX_DECORATORS.has(name)) {
+      const arg = readLatexArgument(source, i)
+      if (arg === null) {
+        out += name
+        continue
+      }
+      const body = convertLatex(arg.content)
+      if (name === 'vec' || name === 'overrightarrow') out += `${body}→`
+      else if (name === 'overleftarrow') out += `←${body}`
+      else out += `${body}${LATEX_DIACRITICS[name] ?? ''}`
+      i = arg.end
+      continue
+    }
+
+    if (Object.prototype.hasOwnProperty.call(LATEX_SYMBOLS, name)) {
+      out += LATEX_SYMBOLS[name]
+      continue
+    }
+
+    // 未知命令：有参数就吞掉参数，没有就只去掉反斜杠
+    const arg = readLatexArgument(source, i)
+    if (arg !== null && source[skipLatexSpaces(source, i)] === '{') {
+      out += convertLatex(arg.content)
+      i = arg.end
+    } else {
+      out += name
+    }
   }
-  text = text.replace(/\\sqrt\s*\{([^{}]*)\}/g, '√($1)')
-  text = text.replace(/\\text\s*\{([^{}]*)\}/g, '$1')
-  text = text.replace(/\\(vec|mathbf|mathrm|mathit|mathcal|mathbb|operatorname)\s*\{([^{}]*)\}/g,
-    (_all, _cmd, body) => body)
-  text = text.replace(/\\(hat|bar|tilde|dot|ddot)\s*\{([^{}]*)\}/g, (_all, cmd, body) => {
-    const diacritic = { hat: '\u0302', bar: '\u0304', tilde: '\u0303', dot: '\u0307', ddot: '\u0308' }[cmd]
-    return diacritic === undefined ? body : `${body}${diacritic}`
-  })
-  for (const [command, symbol] of LATEX_SYMBOLS) {
-    text = text.split(command).join(symbol)
-  }
-  // 剩下的 \left \right 之类
-  text = text.replace(/\\(left|right|big|Big|bigg|Bigg)\b/g, '')
-  text = text.replace(/\\\\/g, ' ')
-  // 去掉残留的单个反斜杠命令名
-  text = text.replace(/\\([A-Za-z]+)/g, '$1')
-  return text
+  return out
 }
 
 /** 处理 `$...$` / `$$...$$`：去掉定界符并把命令换成 Unicode。 */
 function stripMath(text) {
   if (typeof text !== 'string' || text.indexOf('$') < 0) return text
   return text
-    .replace(/\$\$([\s\S]*?)\$\$/g, (_all, body) => latexToText(body))
-    .replace(/\$([^$\n]+)\$/g, (_all, body) => latexToText(body))
+    .replace(/\$\$([\s\S]*?)\$\$/g, (_all, body) => latexToText(body).trim())
+    .replace(/\$([^$\n]+)\$/g, (_all, body) => latexToText(body).trim())
 }
 
 /* ------------------------------------------------------------------ */
